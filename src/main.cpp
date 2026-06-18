@@ -1,0 +1,131 @@
+#include "chess.hpp"
+
+#include <chrono>
+#include <exception>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+void print_usage() {
+  std::cout
+      << "Usage:\n"
+      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
+      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
+}
+
+std::string format_double(double value) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(3) << value;
+  return out.str();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  using namespace gpu_perft;
+
+  std::string fen;
+  bool use_startpos = false;
+  bool split = false;
+  int depth = -1;
+  GpuConfig config;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--fen" && i + 1 < argc) {
+      fen = argv[++i];
+    } else if (arg == "--startpos") {
+      use_startpos = true;
+    } else if (arg == "--depth" && i + 1 < argc) {
+      depth = std::stoi(argv[++i]);
+    } else if (arg == "--split") {
+      split = true;
+    } else if (arg == "--cpu") {
+      config.enabled = false;
+    } else if (arg == "--split-depth" && i + 1 < argc) {
+      config.split_depth = std::stoi(argv[++i]);
+    } else if (arg == "--launch-depth" && i + 1 < argc) {
+      config.launch_depth = std::stoi(argv[++i]);
+    } else if (arg == "--cpu-fallback-depth" && i + 1 < argc) {
+      config.cpu_fallback_depth = std::stoi(argv[++i]);
+    } else if (arg == "--threads" && i + 1 < argc) {
+      config.threads_per_block = std::stoi(argv[++i]);
+    } else if (arg == "--stack-size" && i + 1 < argc) {
+      config.stack_size_bytes = std::stoi(argv[++i]);
+    } else if (arg == "--help" || arg == "-h") {
+      print_usage();
+      return 0;
+    } else {
+      std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+      print_usage();
+      return 1;
+    }
+  }
+
+  if (depth < 0) {
+    std::cerr << "--depth is required\n";
+    print_usage();
+    return 1;
+  }
+
+  if (fen.empty()) {
+    if (!use_startpos) {
+      use_startpos = true;
+    }
+    fen = kStartPosFen;
+  }
+
+  Board board;
+  std::string error;
+  if (!parse_fen(fen, board, error)) {
+    std::cerr << "FEN parse error: " << error << "\n";
+    return 1;
+  }
+
+  if (config.enabled) {
+    const auto device = query_device_info();
+    if (!device.available) {
+      std::cerr << "No CUDA device available, use --cpu or run on a CUDA host\n";
+      return 1;
+    }
+    std::cout << "Device: " << device.name << " (sm_" << device.major << device.minor << ")\n";
+  }
+
+  try {
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = run_perft(board, depth, split, config);
+    const auto end = std::chrono::steady_clock::now();
+
+    const double elapsed = std::chrono::duration<double>(end - start).count();
+    const double nps = elapsed > 0.0 ? static_cast<double>(result.nodes) / elapsed : 0.0;
+
+    if (split) {
+      for (const auto& entry : result.split) {
+        std::cout << move_to_uci(entry.move) << ": " << entry.nodes << "\n";
+      }
+    }
+
+    if (config.enabled && !split && result.gpu_launch_depth > 0) {
+      std::cout << "gpu launch depth: " << result.gpu_launch_depth;
+      if (result.gpu_launch_depth_auto) {
+        std::cout << " (auto)";
+      }
+      if (result.gpu_prefix_depth > 0) {
+        std::cout << ", cpu prefix depth: " << result.gpu_prefix_depth;
+      }
+      std::cout << "\n";
+    }
+
+    std::cout << "nodes: " << result.nodes << "\n";
+    std::cout << "time: " << format_double(elapsed) << " s\n";
+    std::cout << "nps: " << format_double(nps) << "\n";
+  } catch (const std::exception& ex) {
+    std::cerr << "perft failed: " << ex.what() << "\n";
+    return 1;
+  }
+
+  return 0;
+}
