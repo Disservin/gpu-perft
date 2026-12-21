@@ -33,6 +33,12 @@ std::string format_double(double value) {
   return out.str();
 }
 
+std::string format_rate(double nps) {
+  if (nps >= 1e12) return format_double(nps / 1e12) + " tnps";
+  if (nps >= 1e9) return format_double(nps / 1e9) + " bnps";
+  return format_double(nps / 1e6) + " mnps";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -154,7 +160,7 @@ int main(int argc, char** argv) {
 
     std::cout << "nodes: " << decimal(result.nodes) << "\n";
     std::cout << "time: " << format_double(elapsed) << " s\n";
-    std::cout << "nps: " << format_double(nps) << "\n";
+    std::cout << "nps: " << format_rate(nps) << "\n";
   } catch (const std::exception& ex) {
     std::cerr << "perft failed: " << ex.what() << "\n";
     return 1;

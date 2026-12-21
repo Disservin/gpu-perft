@@ -77,3 +77,17 @@ def find_first_mismatch(
             return move, None, gpu_nodes, "extra move in gpu output"
 
     return None, None, None, ""
+
+
+RATE_UNITS = {"mnps": 1e6, "bnps": 1e9, "tnps": 1e12}
+
+
+def parse_rate(text: str) -> float:
+    """Convert a rate printed by gpu-perft, such as "1.799 tnps", to nodes/s."""
+    value, unit = text.split()
+    return float(value) * RATE_UNITS[unit]
+
+
+def format_rate(nps: float) -> str:
+    unit = "tnps" if nps >= 1e12 else "bnps" if nps >= 1e9 else "mnps"
+    return f"{nps / RATE_UNITS[unit]:.3f} {unit}"

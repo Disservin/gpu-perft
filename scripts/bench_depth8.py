@@ -3,6 +3,8 @@ from pathlib import Path
 from statistics import median
 import subprocess
 
+from perft_tools import format_rate, parse_rate
+
 binary = Path(__file__).resolve().parents[1] / "build" / "gpu-perft"
 variants = [(), ("--no-packed",), ("--large-frontier",), ("--no-packed", "--large-frontier")]
 samples = {args: [] for args in variants}
@@ -17,8 +19,8 @@ for trial in range(5):
         if int(fields["nodes"]) != 84_998_978_956:
             raise RuntimeError(f"Incorrect result for {args}\n{output}")
         if trial:  # Exclude one warmup per variant.
-            samples[args].append(float(fields["nps"]) / 1e9)
+            samples[args].append(parse_rate(fields["nps"]))
 
 for args, rates in samples.items():
     label = " ".join(args) or "default (packed)"
-    print(f"{label:28} {median(rates):7.2f} GN/s median  [{min(rates):.2f}, {max(rates):.2f}]")
+    print(f"{label:28} {format_rate(median(rates)):>13} median  [{format_rate(min(rates))}, {format_rate(max(rates))}]")

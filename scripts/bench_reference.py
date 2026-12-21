@@ -5,6 +5,8 @@ from statistics import median
 import subprocess
 from time import perf_counter
 
+from perft_tools import format_rate, parse_rate
+
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
     "start8": (["--startpos"], 8, 84_998_978_956),
@@ -26,8 +28,8 @@ def measure(binary, case, mode):
     fields = dict(line.split(": ", 1) for line in output.splitlines() if ": " in line)
     if int(fields["nodes"]) != expected:
         raise RuntimeError(f"Bad count for {case} {mode}, expected {expected}\n{output}")
-    rate = float(fields["nps"]) / 1e9
-    print(f"{case:8} {mode:6} {rate:10.2f} GN/s  search {fields['time']}  wall {wall:.3f} s", flush=True)
+    rate = parse_rate(fields["nps"])
+    print(f"{case:8} {mode:6} {format_rate(rate):>13}  search {fields['time']}  wall {wall:.3f} s", flush=True)
     return rate
 
 
@@ -47,7 +49,7 @@ def main():
             for mode in args.modes[offset:] + args.modes[:offset]:
                 samples[mode].append(measure(args.binary, case, mode))
         for mode, rates in samples.items():
-            print(f"{case:8} {mode:6} median {median(rates):.2f} GN/s")
+            print(f"{case:8} {mode:6} median {format_rate(median(rates))}")
 
 
 if __name__ == "__main__":
