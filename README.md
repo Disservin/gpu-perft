@@ -194,3 +194,16 @@ same reply counter. For alternating runs with count checks, use
 ```bash
 python3 scripts/bench_reference.py --cases start9 --modes boards off --runs 3
 ```
+
+## Credits
+
+The early design of this project was based on
+[perft_gpu_2026](https://github.com/ankan-ban/perft_gpu_2026) by Ankan Banerjee,
+in particular the host-driven breadth-first search and the fused kernel for the
+last two plies. The bitboard move generation in `src/chess_movegen_*.hpp` is
+still partly adapted from it. It is available under the
+[MIT License](licenses/perft_gpu_2026.txt).
+
+## License
+
+This project is available under the [MIT License](LICENSE).
