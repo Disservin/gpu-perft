@@ -1,6 +1,6 @@
 #include "chess.hpp"
-#include "chess_leaf.hpp"
-#include "chess_movegen.hpp"
+#include "chess_bulk.hpp"
+#include "chess_position.hpp"
 #include <chrono>
 #include <iostream>
 
@@ -15,9 +15,6 @@
 #include <vector>
 
 namespace gpu_perft {
-
-__device__ Lines g_lines[kBoardSquares];
-__device__ Bitboard g_knight[kBoardSquares];
 
 namespace {
 
@@ -75,112 +72,6 @@ DeviceInfo query_device_info() {
 }
 
 namespace {
-// Piece codes 1..6 in three planes. Clocks do not affect perft.
-struct Position {
-  Bitboard a, b, c, white;
-  unsigned state, root;
-  GPU_PERFT_HD_INLINE static Position pack(const Board &p, unsigned root) {
-    Bitboard t[6];
-    for (int i = 0; i < 6; ++i)
-      t[i] = p.pieces[White][i] | p.pieces[Black][i];
-    int ep = p.ep_square;
-    if (ep >= 0 && !(pawn_attacks_parallel(Color(p.side_to_move),
-                                           p.pieces[p.side_to_move][Pawn]) &
-                     bit(ep)))
-      ep = kNoSquare;
-    return {
-        t[Pawn] | t[Bishop] | t[Queen],
-        t[Knight] | t[Bishop] | t[King],
-        t[Rook] | t[Queen] | t[King],
-        p.occupied[White],
-        unsigned(p.side_to_move | (p.castling_rights << 1) | ((ep + 1) << 5)),
-        root};
-  }
-  // Mirror ranks while preserving files so castling retains its direction.
-  GPU_PERFT_HD_INLINE static Bitboard flip(Bitboard x) {
-#ifdef __CUDA_ARCH__
-    return (Bitboard(__byte_perm(unsigned(x), 0, 0x0123)) << 32) |
-           __byte_perm(unsigned(x >> 32), 0, 0x0123);
-#else
-    return __builtin_bswap64(x);
-#endif
-  }
-
-  GPU_PERFT_HD_INLINE Position reverse() const {
-    unsigned rights = (state >> 1) & 15;
-    unsigned ep = state >> 5;
-    return {flip(a),
-            flip(b),
-            flip(c),
-            flip((a | b | c) & ~white),
-            ((rights & 3) << 3) | ((rights & 12) >> 1) |
-                (ep ? (((ep - 1) ^ 56) + 1) << 5 : 0),
-            root};
-  }
-
-  // The moving side always owns the low ranks. Update all three planes
-  // directly, clearing the destination even for ordinary captures.
-  GPU_PERFT_HD_INLINE Position child(Move m) const {
-    Bitboard from = bit(m.from()), to = bit(m.to());
-    Bitboard keep = ~(from | to);
-    Bitboard x = (a & keep) | ((a & from) ? to : 0);
-    Bitboard y = (b & keep) | ((b & from) ? to : 0);
-    Bitboard z = (c & keep) | ((c & from) ? to : 0);
-    Bitboard us = (white ^ from) | to;
-    unsigned rights = (state >> 1) & 15;
-    if (from & bit(SQ_E1))
-      rights &= ~3u;
-    if (from & bit(SQ_H1))
-      rights &= ~1u;
-    if (from & bit(SQ_A1))
-      rights &= ~2u;
-    if (to & bit(SQ_H8))
-      rights &= ~4u;
-    if (to & bit(SQ_A8))
-      rights &= ~8u;
-    unsigned ep = 0;
-    if (m.kind() == MoveDoublePush &&
-        ((east_one(to) | west_one(to)) & a & ~(b | c | white)))
-      ep = m.to() - 7;
-    if (m.kind() == MoveEnPassant)
-      x &= ~(to >> 8);
-    if (m.is_promotion()) {
-      unsigned code = unsigned(m.promotion_piece()) + 1;
-      x = (x & ~to) | ((code & 1) ? to : 0);
-      y |= (code & 2) ? to : 0;
-      z |= (code & 4) ? to : 0;
-    }
-    if (m.kind() == MoveKingCastle || m.kind() == MoveQueenCastle) {
-      Bitboard rook = m.kind() == MoveKingCastle ? 0xa0ULL : 0x09ULL;
-      z ^= rook;
-      us ^= rook;
-    }
-    return Position{x, y, z, us, (rights << 1) | (ep << 5), root}.reverse();
-  }
-
-  template <bool Normalized = false> GPU_PERFT_HD_INLINE Board unpack() const {
-    Board p{};
-    p.side_to_move = Normalized ? 0 : (state & 1);
-    p.castling_rights = (state >> 1) & 15;
-    p.ep_square = int(state >> 5) - 1;
-    p.occupied_all = a | b | c;
-    p.occupied[White] = white;
-    p.occupied[Black] = p.occupied_all & ~white;
-    for (int i = 0; i < 2; ++i) {
-      auto m = p.occupied[i];
-      auto *t = p.pieces[i];
-      t[Pawn] = m & a & ~(b | c);
-      t[Knight] = m & b & ~(a | c);
-      t[Bishop] = m & a & b;
-      t[Rook] = m & c & ~(a | b);
-      t[Queen] = m & a & c;
-      t[King] = m & b & c;
-    }
-    return p;
-  }
-};
-static_assert(sizeof(Position) == 40);
-
 // Two 16-bit moves per bank word. Each lane owns one column.
 // Rare high-mobility boards replay generation for the next window.
 struct Window {
@@ -238,6 +129,37 @@ __global__ void expand_standard(const Position *input, unsigned n,
         Position::pack(make_move(board, moves[j]), root);
 }
 
+// Queue items hold an 18-bit parent index and a 14-bit move. Captures need no
+// mark because advance() always clears the destination. A promotion stores its
+// piece in the destination rank, which is known to be the last one.
+struct QueuedMove {
+  static constexpr unsigned parent_bits = 18;
+  static constexpr unsigned special = 1u << 12, promotion = 2u << 12;
+  __device__ __forceinline__ static unsigned pack(unsigned parent, Move m) {
+    unsigned code = m.value & 0xfff;
+    if (m.is_promotion())
+      code = (code & 0x1ff) | promotion |
+             (unsigned(m.promotion_piece() - Knight) << 9);
+    else if (m.kind() != MoveQuiet && m.kind() != MoveCapture)
+      code |= special;
+    return (parent << 14) | code;
+  }
+  __device__ __forceinline__ static Move move(unsigned item) {
+    const unsigned squares = item & 0xfff;
+    if (item & promotion)
+      return Move((squares & 0x1ff) | (7u << 9) |
+                  ((MovePromoKnight + (squares >> 9)) << 12));
+    if (!(item & special))
+      return Move(squares);
+    const unsigned from = item & 63, to = (item >> 6) & 63;
+    const unsigned kind = to == from + 16 ? MoveDoublePush
+                          : from != SQ_E1 ? MoveEnPassant
+                          : to == SQ_G1   ? MoveKingCastle
+                                          : MoveQueenCastle;
+    return Move(squares | (kind << 12));
+  }
+};
+
 // Every lane participates, including padding lanes in the last warp.
 template <class Output>
 __global__ void __launch_bounds__(256, 2)
@@ -275,7 +197,7 @@ __global__ void __launch_bounds__(256, 2)
     }
     unsigned dst = base + prefix - count + j;
     if constexpr (std::is_same_v<Output, unsigned>)
-      output[dst] = (i << 16) | moves.get(j).value;
+      output[dst] = QueuedMove::pack(i, moves.get(j));
     else
       output[dst] = p.child(moves.get(j));
   }
@@ -376,8 +298,7 @@ __global__ void compact_positions(const Position *input, Position *output,
   output[atomicAdd(size, 1u)] = p;
 }
 
-template <bool Fast>
-__device__ __forceinline__ unsigned count_two_plies(const Position &p) {
+__device__ __forceinline__ unsigned count_two_plies_classic(const Position &p) {
   unsigned local = 0;
   extern __shared__ unsigned pool[];
   Window moves{pool + threadIdx.x, 0};
@@ -386,14 +307,95 @@ __device__ __forceinline__ unsigned count_two_plies(const Position &p) {
     const Board board = p.unpack<true>();
     count = detail::generate_legal_moves<White>(board, moves);
     const unsigned end = min(count, moves.first + 64);
-    for (unsigned j = moves.first; j < end; ++j) {
-      const Board reply = p.child(moves.get(j)).unpack<true>();
-      local +=
-          Fast ? count_replies(reply) : detail::count_legal_moves<White>(reply);
-    }
+    for (unsigned j = moves.first; j < end; ++j)
+      local += detail::count_legal_moves<White>(
+          p.child(moves.get(j)).unpack<true>());
     moves.first += 64;
   } while (moves.first < count);
   return local;
+}
+
+// Shared memory of one warp for counting two plies. Every lane counts the
+// regular moves of its own parent and stages the irregular ones. The warp then
+// drains all staged moves together, so lanes with few moves do not idle.
+struct WarpQueue {
+  static constexpr unsigned slots = 32;
+  Bitboard planes[4][32];
+  unsigned state[32], weight[32];
+  unsigned short moves[slots][32];
+  // Lane and slot of each staged move, without gaps.
+  unsigned short order[slots * 32];
+};
+constexpr unsigned queue_bytes = sizeof(WarpQueue) / 32;
+
+// Returns this lane's part of the warp total. Lanes without a parent pass
+// valid = false and still help with the queue. With Shared = false each lane
+// drains only its own moves, which keeps the results of parents apart.
+template <bool Weighted, bool Shared = true>
+__device__ __forceinline__ Total count_two_plies(const Position &p,
+                                                 bool valid) {
+  extern __shared__ WarpQueue queues[];
+  WarpQueue &q = queues[threadIdx.x / 32];
+  const unsigned lane = threadIdx.x % 32;
+  Total sum = 0;
+  if (Shared && valid) {
+    q.planes[0][lane] = p.a;
+    q.planes[1][lane] = p.b;
+    q.planes[2][lane] = p.c;
+    q.planes[3][lane] = p.white;
+    q.state[lane] = p.state;
+    if (Weighted)
+      q.weight[lane] = p.root;
+  }
+  // Repeat generation in the rare case that the staging area overflows.
+  for (unsigned first = 0;; first += WarpQueue::slots) {
+    unsigned count = 0;
+    if (valid) {
+      const unsigned regular =
+          count_regular(p.a, p.b, p.c, p.white, (p.state >> 1) & 15,
+                        int(p.state >> 5) - 1, [&](Move m) {
+                          const unsigned slot = count++ - first;
+                          if (slot < WarpQueue::slots)
+                            q.moves[slot][lane] = m.value;
+                        });
+      if (!first)
+        sum += Weighted ? Total(regular) * p.root : regular;
+    }
+    const bool more = count > first + WarpQueue::slots;
+    const unsigned staged =
+        count > first ? min(count - first, WarpQueue::slots) : 0;
+    if constexpr (Shared) {
+      unsigned end = staged;
+#pragma unroll
+      for (int d = 1; d < 32; d *= 2) {
+        const unsigned x = __shfl_up_sync(0xffffffff, end, d);
+        if (lane >= d)
+          end += x;
+      }
+      for (unsigned j = 0; j < staged; ++j)
+        q.order[end - staged + j] = (j << 5) | lane;
+      const unsigned total = __shfl_sync(0xffffffff, end, 31);
+      __syncwarp();
+      for (unsigned j = lane; j < total; j += 32) {
+        const unsigned item = q.order[j], owner = item & 31;
+        const Position parent{q.planes[0][owner], q.planes[1][owner],
+                              q.planes[2][owner], q.planes[3][owner],
+                              q.state[owner], 0};
+        const unsigned replies =
+            parent.advance(Move(q.moves[item >> 5][owner])).replies();
+        sum += Weighted ? Total(replies) * q.weight[owner] : replies;
+      }
+      __syncwarp();
+      if (!__any_sync(0xffffffff, more))
+        break;
+    } else {
+      for (unsigned j = 0; j < staged; ++j)
+        sum += p.advance(Move(q.moves[j][lane])).replies();
+      if (!more)
+        break;
+    }
+  }
+  return sum;
 }
 
 __device__ __forceinline__ void add_total(Total *totals, unsigned root,
@@ -403,22 +405,33 @@ __device__ __forceinline__ void add_total(Total *totals, unsigned root,
     atomicExch(overflow, 1u);
 }
 
-constexpr unsigned max_move_parents = 1u << 16;
+constexpr unsigned max_move_parents = 1u << QueuedMove::parent_bits;
 
-// Each item identifies one move in a batch of at most 2^16 parents.
-// No path weights are needed for uncached, unsplit traversal.
+// Each item identifies one move in a batch of at most 2^18 parents.
+// Weighted batches multiply each count by the paths reaching its parent.
+template <bool Weighted>
 __global__ void __launch_bounds__(256, 2)
     finish_moves(const Position *parents, const unsigned *moves,
                  const unsigned *length, Total *totals, unsigned *overflow) {
   const unsigned n = *length;
   Total value = 0;
-  for (unsigned i = blockDim.x * blockIdx.x + threadIdx.x; i < n;
+  const unsigned lane = threadIdx.x % 32;
+  // Whole warps advance together since their lanes share a queue.
+  for (unsigned i = blockDim.x * blockIdx.x + threadIdx.x; i - lane < n;
        i += blockDim.x * gridDim.x) {
-    unsigned item = moves[i];
-    Position p = parents[item >> 16].child(Move(item & 65535));
-    value += count_two_plies<true>(p);
+    Position p{};
+    if (i < n) {
+      const unsigned item = moves[i];
+      p = parents[item >> 14].child(QueuedMove::move(item));
+    }
+    value += count_two_plies<Weighted>(p, i < n);
+    // One round adds less than 2^53 per lane. Leave room to sum the warp.
+    if (Weighted && (value >> 57)) {
+      add_total(totals, 0, value, overflow);
+      value = 0;
+    }
   }
-// Even the whole batch is bounded by 2^16 * 256^3.
+// Unweighted, even the whole batch is bounded by 2^18 * 256^3.
 #pragma unroll
   for (int d = 16; d; d /= 2)
     value += __shfl_down_sync(0xffffffff, value, d);
@@ -434,7 +447,14 @@ __global__ void __launch_bounds__(256, 2)
   // At most kMaxMoves squared before applying the path weight.
   unsigned local = 0;
   unsigned root = 0;
-  if (i < n) {
+  Total sum = 0;
+  if constexpr (Packed && Two && Fast) {
+    Position p{};
+    if (i < n)
+      p = input[i];
+    root = p.root;
+    sum = count_two_plies<!Split, !Split>(p, i < n);
+  } else if (i < n) {
     auto p = input[i];
     root = p.root;
     if constexpr (!Packed) {
@@ -447,17 +467,15 @@ __global__ void __launch_bounds__(256, 2)
       } else
         local = count_legal_moves(board);
     } else if constexpr (Two) {
-      local = count_two_plies<Fast>(p);
+      local = count_two_plies_classic(p);
     } else {
       const Board board = p.unpack<true>();
       local = detail::count_legal_moves<White>(board);
     }
   }
-  Total sum = local;
-  if constexpr (!Split) {
-    sum *= root;
+  sum += Split ? Total(local) : Total(local) * root;
+  if constexpr (!Split)
     root = 0;
-  }
   // Siblings usually share a root. Mixed warps accumulate individually.
   if (!Split ||
       __all_sync(0xffffffff, root == __shfl_sync(0xffffffff, root, 0))) {
@@ -474,26 +492,64 @@ __global__ void __launch_bounds__(256, 2)
 
 template <class T> struct Buffer {
   T *data = nullptr;
-  explicit Buffer(size_t n) {
+  explicit Buffer(size_t n) { allocate(n); }
+  Buffer(const Buffer &) = delete;
+  ~Buffer() { release(); }
+  void allocate(size_t n) {
+    release();
     if (n)
       check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
   }
-  Buffer(const Buffer &) = delete;
-  ~Buffer() {
+  void release() {
     if (data)
       cudaFree(data);
+    data = nullptr;
   }
 };
 
+// Shares equal positions between batches. The memory is allocated on first use
+// because reserving gigabytes takes longer than many searches.
 struct LeafTable {
-  Position *dense;
-  Total *slots;
   unsigned *used;
-  unsigned limit;
+  unsigned maximum;
+  unsigned limit = 0;
   unsigned count = 0;
+  Buffer<Position> dense{0};
+  Buffer<Total> slots{0};
+
+  static constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
+  // Leave memory for the CUDA runtime and other applications.
+  static unsigned affordable(size_t wanted) {
+    size_t available, total;
+    check_cuda(cudaMemGetInfo(&available, &total), "query leaf memory");
+    while (wanted > available / 4 * 3 / entry_bytes)
+      wanted /= 2;
+    return unsigned(wanted);
+  }
+
+  // Size the table for the unique children of a complete level. If the level
+  // is only a part of the search, or an earlier guess was too small, take all.
+  void start(unsigned parents, bool complete, unsigned batch) {
+    size_t wanted = std::max(batch, 1u << 20);
+    while (wanted < (complete && !limit ? 16ull * parents : maximum))
+      wanted *= 2;
+    wanted = std::min<size_t>(wanted, maximum);
+    if (wanted > limit) {
+      dense.release();
+      slots.release();
+      limit = affordable(wanted);
+      if (limit < batch)
+        throw std::runtime_error("insufficient memory for the leaf table");
+      dense.allocate(limit);
+      slots.allocate(2ull * limit);
+      if (limit < wanted)
+        maximum = limit;
+    }
+    clear();
+  }
 
   void clear() {
-    check_cuda(cudaMemset(slots, 0, 2ull * limit * sizeof(Total)),
+    check_cuda(cudaMemset(slots.data, 0, 2ull * limit * sizeof(Total)),
                "clear leaf slots");
     check_cuda(cudaMemset(used, 0, sizeof(unsigned)), "clear leaf count");
     count = 0;
@@ -513,6 +569,12 @@ struct Search {
   LeafTable *leaves;
   bool fast;
   unsigned *move_queue;
+  // False below a level that had to be split to fit.
+  bool complete = true;
+
+  // The final expansion that produces positions for the shared table. The move
+  // queue finishes three plies faster than a table lookup saves one.
+  int collect_depth() const { return move_queue ? 4 : 3; }
 
   template <bool Two, bool Split>
   void launch(const Position *input, unsigned n) {
@@ -522,7 +584,8 @@ struct Search {
           <<<blocks, threads>>>(input, n, totals, size + 1);
     } else if (fast && Two) {
       finish<Two, Split, true, true>
-          <<<blocks, threads, threads * 128>>>(input, n, totals, size + 1);
+          <<<blocks, threads, threads * queue_bytes>>>(input, n, totals,
+                                                       size + 1);
     } else {
       finish<Two, Split, true><<<blocks, threads, Two ? threads * 128 : 0>>>(
           input, n, totals, size + 1);
@@ -534,10 +597,13 @@ struct Search {
     if (!leaves || !leaves->count)
       return;
     unsigned slots = 2 * leaves->limit;
-    assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense, leaves->slots,
+    assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense.data, leaves->slots.data,
                                                  slots);
     check_cuda(cudaGetLastError(), "assign leaf weights");
-    launch<true, false>(leaves->dense, leaves->count);
+    if (move_queue)
+      visit(leaves->dense.data, leaves->count, 3);
+    else
+      launch<true, false>(leaves->dense.data, leaves->count);
   }
 
   void visit(const Position *input, unsigned n, int depth) {
@@ -571,21 +637,26 @@ struct Search {
         // stride loop consumes the exact length written by expand.
         unsigned workers =
             std::min(8192u, (parents * 32 + threads - 1) / threads);
-        finish_moves<<<workers, threads, threads * 128>>>(
+        const auto finish_queue =
+            scratch ? finish_moves<true> : finish_moves<false>;
+        finish_queue<<<workers, threads, threads * queue_bytes>>>(
             input + j, move_queue, size, totals, size + 1);
         check_cuda(cudaGetLastError(), "count queued moves");
       }
       return;
     }
+    if (leaves && depth == collect_depth() && !leaves->limit)
+      leaves->start(n, complete, capacity);
     // Avoid first expanding an entire oversized batch when no per-batch
     // merging is needed. The existing retry handles unusually high fanout.
-    if ((!scratch || (leaves && depth == 3)) && n > capacity / 8) {
+    if ((!scratch || (leaves && depth == collect_depth())) && n > capacity / 8) {
       unsigned chunk = std::max(1u, capacity / 32);
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
       return;
     }
     if (n > (1u << 23)) {
+      complete = false;
       visit(input, n / 2, depth);
       visit(input + n / 2, n - n / 2, depth);
       return;
@@ -608,18 +679,19 @@ struct Search {
     if (children > capacity) {
       unsigned chunk = std::max(
           1u, unsigned(size_t(n) * capacity * 9 / (size_t(children) * 10)));
+      complete = false;
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
       return;
     }
-    if (leaves && depth == 3 && children) {
+    if (leaves && depth == collect_depth() && children) {
       // Even if all children are distinct, the load factor stays <= 1/2.
       if (children > leaves->limit - leaves->count) {
         drain();
-        leaves->clear();
+        leaves->start(n, false, capacity);
       }
       collect_leaves<<<(children + 255) / 256, 256>>>(
-          merge ? scratch : arena, children, leaves->dense, leaves->slots,
+          merge ? scratch : arena, children, leaves->dense.data, leaves->slots.data,
           2 * leaves->limit - 1, leaves->used);
       check_cuda(cudaGetLastError(), "collect shared leaves");
       check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
@@ -688,31 +760,26 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   // bounded traversal on devices where those buffers would be smaller.
   constexpr size_t queue_size = size_t(max_move_parents) * kMaxMoves;
   const bool queue =
-      depth >= 3 && !config.cache && !split && config.packed &&
+      depth >= 3 && !split && config.packed &&
       config.fast_count && !config.materialize &&
       queue_size * sizeof(unsigned) <= 2ull * capacity * sizeof(Position);
   Buffer<unsigned> moves(queue ? queue_size : 0);
   Buffer<Position> storage(batch + size_t(depth - (queue ? 3 : 1)) * capacity);
   Buffer<Position> scratch(cache ? capacity : 1);
   Buffer<Total> table(cache ? capacity * 2 : 1);
+  // Sharing across batches pays off once the frontier outgrows one batch.
+  const bool automatic = config.leaf_tt < 0 && queue && depth >= 8;
   unsigned limit = 0;
-  if (config.leaf_tt && cache && config.packed) {
-    size_t available;
-    check_cuda(cudaMemGetInfo(&available, &total), "query leaf memory");
-    // Reserve room for CUDA runtime allocations and other applications.
-    size_t budget =
-        (available / 4 * 3) / (sizeof(Position) + 2 * sizeof(Total));
-    limit = std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 24 : 27));
-    while (limit > budget)
-      limit >>= 1;
-    if (limit < capacity)
-      throw std::runtime_error("insufficient memory for --leaf-tt");
+  if ((config.leaf_tt > 0 || automatic) && cache && config.packed) {
+    limit = LeafTable::affordable(
+        std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 27)));
+    if (limit < capacity) {
+      if (!automatic)
+        throw std::runtime_error("insufficient memory for --leaf-tt");
+      limit = 0;
+    }
   }
-  Buffer<Position> dense(limit);
-  Buffer<Total> slots(2 * limit);
-  LeafTable leaves{dense.data, slots.data, counters.data + 2, limit};
-  if (limit)
-    leaves.clear();
+  LeafTable leaves{counters.data + 2, limit};
   Search traversal{storage.data + batch,
                    capacity,
                    threads,

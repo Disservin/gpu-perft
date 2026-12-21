@@ -23,7 +23,6 @@ add_executable(gpu-perft
 
 target_include_directories(gpu-perft PRIVATE src)
 target_compile_features(gpu-perft PRIVATE cxx_std_20 cuda_std_20)
-set_target_properties(gpu-perft PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 
 target_compile_options(gpu-perft PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3>
@@ -81,4 +80,19 @@ if(BUILD_TESTING)
       --fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
     set_tests_properties(raw_kiwi_${counter} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 8031647685[^0-9]")
   endforeach()
+endif()
+
+if(BUILD_TESTING)
+  # Checks both leaf counters against ordinary generation on random games.
+  add_executable(bulk-test tests/bulk_test.cpp src/chess.cpp src/chess_sliders.cpp)
+  target_include_directories(bulk-test PRIVATE src)
+  target_compile_options(bulk-test PRIVATE -O2)
+  add_test(NAME cpu_bulk_counters COMMAND bulk-test 1000)
+  foreach(mode IN ITEMS materialize no-leaf-tt)
+    add_test(NAME gpu_depth8_${mode} COMMAND gpu-perft --startpos --depth 8 --${mode})
+    set_tests_properties(gpu_depth8_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 84998978956[^0-9]")
+  endforeach()
+  # Exceeds one batch of the shared table and uses large path weights.
+  add_test(NAME gpu_depth10 COMMAND gpu-perft --startpos --depth 10)
+  set_tests_properties(gpu_depth10 PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 69352859712417[^0-9]")
 endif()

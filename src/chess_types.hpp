@@ -216,7 +216,7 @@ struct GpuConfig {
   bool materialize = false;
   bool timing = false;
   bool large_frontier = false;
-  bool leaf_tt = false;
+  int leaf_tt = -1;  // -1 selects it automatically
   int split_depth = 4;
   int launch_depth = 0;
   int cpu_fallback_depth = 4;
