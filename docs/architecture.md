@@ -111,7 +111,7 @@ again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
 up, so it cannot overflow. A full table drains, and the tables drain from the
 top at the end. Each is allocated on first use and
-sized from the number of parents, up to 2^27 positions (7 GiB) and subject to
+sized from the number of parents, up to 2^28 positions (14 GiB) and subject to
 free memory. Tables live for one search. Cached NPS therefore measures all
 represented paths, including repeated positions.
 

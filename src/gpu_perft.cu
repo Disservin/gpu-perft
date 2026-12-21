@@ -1018,7 +1018,7 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   unsigned limit = 0;
   if ((config.leaf_tt > 0 || automatic) && cache && config.packed) {
     limit = LeafTable::affordable(
-        std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 27)),
+        std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 28)),
         share.per_device);
     if (limit < capacity) {
       if (!automatic)
