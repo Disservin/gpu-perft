@@ -1,7 +1,7 @@
 # GPU perft architecture and development plan
 
-This covers the single-GPU engine and the
-CPU reference path. The final section lists proposed work.
+This covers the GPU engine and the CPU
+reference path. The final section lists proposed work.
 
 ## Overview
 
@@ -133,6 +133,33 @@ depth 11 finishes 1.05 billion positions at ply eight, of which 0.99 billion
 are distinct. At depth 12, partitions by position hash finished 3.14 billion
 positions for each filled table at ply eight. Following the waiting side
 finishes 1.14 billion.
+
+### Several GPUs
+
+With `--gpus`, one thread per device runs the same search. All devices repeat
+the first plies, which take little time. At one fixed ply each device then
+keeps only the positions whose hash falls into its range. The ranges cover all
+hashes without overlap and the choice depends only on the position, so every
+path is counted once. This holds even if devices have different memory or merge
+different positions. No data moves between devices, and the host adds up their
+totals.
+
+Uncached searches divide after four plies, or with three plies left if that
+comes first. Searches with one shared table divide its positions, so equal
+positions meet on one device. Searches with two or more tables divide the level
+above the last one by the side that has just moved, as partitions do. Devices
+then rarely search the same position in the last table. Ranges are proportional
+to cores times clock.
+
+This has not been run on more than one physical GPU. Running each device's
+share alone on an RTX 4090 gives the time that several of them should need. The
+estimate excludes CUDA startup and contention on the host.
+
+| Traversal | 1 GPU | 2 GPUs, estimated | 4 GPUs, estimated |
+| --- | ---: | ---: | ---: |
+| Startpos D9, uncached | 1.09 s | 0.55 s | 0.30 s |
+| Startpos D10, default | 1.47 s | 0.85 s | 0.46 s |
+| Startpos D11, default | 15.5 s | 7.9 s | 4.3 s |
 
 ### Uncached totals
 

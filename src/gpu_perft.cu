@@ -8,9 +8,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <exception>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -52,24 +55,28 @@ void initialize_device_slider_tables() {
 
 } // namespace
 
-DeviceInfo query_device_info() {
-  DeviceInfo info;
+std::vector<DeviceInfo> query_devices() {
   int count = 0;
-  if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
-    return info;
+  if (cudaGetDeviceCount(&count) != cudaSuccess)
+    return {};
+  std::vector<DeviceInfo> devices(count);
+  for (int i = 0; i < count; ++i) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, i) != cudaSuccess)
+      continue;
+    DeviceInfo &info = devices[i];
+    info.available = true;
+    info.name = prop.name;
+    info.major = prop.major;
+    info.minor = prop.minor;
+    info.global_mem_bytes = prop.totalGlobalMem;
+    int clock = 0;
+    if (cudaDeviceGetAttribute(&clock, cudaDevAttrClockRate, i) != cudaSuccess ||
+        clock <= 0)
+      clock = 1;
+    info.speed = double(prop.multiProcessorCount) * clock;
   }
-
-  cudaDeviceProp prop{};
-  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
-    return info;
-  }
-
-  info.available = true;
-  info.name = prop.name;
-  info.major = prop.major;
-  info.minor = prop.minor;
-  info.global_mem_bytes = prop.totalGlobalMem;
-  return info;
+  return devices;
 }
 
 namespace {
@@ -285,14 +292,44 @@ __global__ void order_groups(const Position *input, unsigned n,
 
 constexpr unsigned max_partitions = 64;
 
-// Expands parents straight into a shared table, keeping one partition. The
-// partition depends on the side that has just moved. It waits during the next
-// ply, so separate partitions have few children in common.
+// Selects positions by the top 16 bits of a hash, from `first` up to `last`.
+// Ranges divide work between table partitions and between devices. The hash of
+// the waiting side gives ranges with few children in common.
+struct HashRange {
+  unsigned first = 0, last = 1u << 16;
+  bool waiting = true;
+  bool everything() const { return !first && last == 1u << 16; }
+  // One of several equal parts.
+  HashRange part(unsigned index, unsigned count) const {
+    const unsigned size = last - first;
+    return {first + size * index / count, first + size * (index + 1) / count,
+            waiting};
+  }
+  __device__ __forceinline__ bool contains(const Position &p) const {
+    const unsigned key =
+        unsigned((waiting ? waiting_key(p) : position_hash(p)) >> 48);
+    return key >= first && key < last;
+  }
+};
+
+// Keeps the positions that belong to this device.
+__global__ void select_positions(const Position *input, unsigned n,
+                                 Position *output, unsigned *size,
+                                 HashRange range) {
+  const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i < n) {
+    const Position p = input[i];
+    if (range.contains(p))
+      output[atomicAdd(size, 1u)] = p;
+  }
+}
+
+// Expands parents straight into a shared table, keeping children in a range.
 __global__ void __launch_bounds__(256, 2)
     expand_into(const Position *input, const unsigned *order, unsigned first,
                 unsigned n, Position *dense,
-                Total *slots, unsigned mask, unsigned *used, unsigned part,
-                unsigned parts) {
+                Total *slots, unsigned mask, unsigned *used, bool filter,
+                HashRange range) {
   const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
   if (i >= n)
     return;
@@ -306,8 +343,7 @@ __global__ void __launch_bounds__(256, 2)
     const unsigned end = min(count, moves.first + 64);
     for (unsigned j = moves.first; j < end; ++j) {
       const Position child = p.child(moves.get(j));
-      if (parts > 1 &&
-          (unsigned(waiting_key(child) >> 48) * parts) >> 16 != part)
+      if (filter && !range.contains(child))
         continue;
       collect(child, position_hash(child), dense, slots, mask, used);
     }
@@ -579,9 +615,21 @@ template <class T> struct Buffer {
 
 // Shares equal positions between batches. The memory is allocated on first use
 // because reserving gigabytes takes longer than many searches.
+// The part of a search done by one worker. All workers repeat the first plies,
+// then each keeps only the positions in its range when `depth` plies remain.
+// The choice depends on nothing but the position, so every path is counted by
+// exactly one worker, whatever each one merged before.
+struct Share {
+  int depth = -1;
+  HashRange range;
+  // Workers on the same device divide its memory.
+  unsigned per_device = 1;
+};
+
 struct LeafTable {
   unsigned *used;
   unsigned maximum;
+  unsigned per_device = 1;
   unsigned limit = 0;
   unsigned count = 0;
   // Parents expanded since the last clear, scaled by the partition kept.
@@ -592,11 +640,11 @@ struct LeafTable {
   static constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
   // Leave memory for the CUDA runtime and other applications. `reserve`
   // entries stay available for tables that have not been allocated yet.
-  static unsigned affordable(size_t wanted, size_t reserve = 0,
-                             size_t reusable = 0) {
+  static unsigned affordable(size_t wanted, unsigned per_device,
+                             size_t reserve = 0, size_t reusable = 0) {
     size_t available, total;
     check_cuda(cudaMemGetInfo(&available, &total), "query leaf memory");
-    const size_t entries = available / 4 * 3 / entry_bytes + reusable;
+    const size_t entries = available / 4 * 3 / per_device / entry_bytes + reusable;
     while (wanted && wanted + reserve > entries)
       wanted /= 2;
     return unsigned(wanted);
@@ -609,7 +657,7 @@ struct LeafTable {
     while (wanted < (complete && !limit ? 16ull * parents : maximum))
       wanted *= 2;
     wanted = std::min<size_t>(wanted, maximum);
-    const unsigned size = affordable(wanted, reserve, limit);
+    const unsigned size = affordable(wanted, per_device, reserve, limit);
     if (size > limit) {
       if (size < batch)
         throw std::runtime_error("insufficient memory for the leaf table");
@@ -651,6 +699,7 @@ struct Search {
   unsigned *move_queue;
   // False below a level that had to be split to fit.
   bool complete = true;
+  Share share;
 
   // The final expansion that produces positions for a shared table. The move
   // queue finishes three plies faster than a table lookup saves one.
@@ -686,8 +735,13 @@ struct Search {
     assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense.data,
                                                  leaves->slots.data, slots);
     check_cuda(cudaGetLastError(), "assign leaf weights");
-    if (move_queue)
-      visit(leaves->dense.data, leaves->count, depth - 1);
+    if (move_queue) {
+      Search next = *this;
+      // The table already left out what belongs to other workers.
+      if (depth - 1 == share.depth)
+        next.share.depth = -1;
+      next.visit(leaves->dense.data, leaves->count, depth - 1);
+    }
     else
       launch<true, false>(leaves->dense.data, leaves->count);
   }
@@ -724,11 +778,16 @@ struct Search {
   // so that the level below can group them in turn.
   void collect_children(const Position *input, unsigned n, int depth) {
     LeafTable *leaves = table_at(depth);
+    HashRange range;
+    if (depth - 1 == share.depth)
+      range = share.range;
+    const double kept = double(range.last - range.first) / (1u << 16);
     unsigned parts = 1;
     bool sorted = false;
     if (const LeafTable *above = table_at(depth + 1); above && above->parents) {
       // Successive levels grow at similar rates.
-      const double expected = 1.2 * above->count / above->parents * n;
+      const double expected =
+          1.2 * above->count / above->parents * n * kept;
       const unsigned limit = leaves->limit ? leaves->limit : leaves->maximum;
       if (expected > limit) {
         sorted = depth == collect_depth();
@@ -746,6 +805,7 @@ struct Search {
       start(depth, n, false);
     };
     for (unsigned part = 0; part < parts; ++part) {
+      const HashRange wanted = range.part(part, parts);
       if (parts > 1 && leaves->count)
         flush();
       for (unsigned done = 0; done < n;) {
@@ -763,12 +823,13 @@ struct Search {
                       threads * 128>>>(
             input, sorted ? order->data : nullptr, done, chunk,
             leaves->dense.data, leaves->slots.data,
-            2 * leaves->limit - 1, leaves->used, part, parts);
+            2 * leaves->limit - 1, leaves->used,
+            !wanted.everything(), wanted);
         check_cuda(cudaGetLastError(), "collect shared positions");
         check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
                               cudaMemcpyDeviceToHost),
                    "read shared position count");
-        leaves->parents += double(chunk) / parts;
+        leaves->parents += chunk * kept / parts;
         done += chunk;
       }
     }
@@ -781,6 +842,25 @@ struct Search {
   void visit(const Position *input, unsigned n, int depth) {
     if (!n)
       return;
+    if (depth == share.depth) {
+      Search next = *this;
+      next.share.depth = -1;
+      next.arena += capacity;
+      next.complete = complete && n <= capacity;
+      for (unsigned start = 0; start < n; start += capacity) {
+        const unsigned chunk = std::min(capacity, n - start);
+        unsigned kept;
+        check_cuda(cudaMemset(size, 0, sizeof(unsigned)), "clear share size");
+        select_positions<<<(chunk + 255) / 256, 256>>>(
+            input + start, chunk, arena, size, share.range);
+        check_cuda(cudaGetLastError(), "select share");
+        check_cuda(
+            cudaMemcpy(&kept, size, sizeof(kept), cudaMemcpyDeviceToHost),
+            "read share size");
+        next.visit(arena, kept, depth);
+      }
+      return;
+    }
     unsigned blocks = (n + threads - 1) / threads;
     if (depth == 1) {
       if (split)
@@ -881,8 +961,12 @@ struct Search {
   }
 };
 
+// Shared tables used by a search if memory allows.
+int wanted_levels(int depth) { return std::clamp(depth - 8, 1, 4); }
+
 std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
-                              const GpuConfig &config, bool split) {
+                              const GpuConfig &config, bool split,
+                              const Share &share = {}) {
   if (boards.empty())
     return {};
   if (depth < 0)
@@ -905,11 +989,13 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
              "clear counters");
   size_t free, total;
   check_cuda(cudaMemGetInfo(&free, &total), "query free memory");
+  free /= share.per_device;
   // Keep the 32-bit reservation counter safe even at maximum fanout.
   bool cache = config.cache && !split && depth >= 3;
   unsigned capacity = std::min<size_t>(
       cache && config.large_frontier ? 1u << 25 : 1u << 22,
-      (free / 5 * 3) / sizeof(Position) / (size_t(depth) + (cache ? 2 : 0)));
+      (free / 5 * 3) / sizeof(Position) / (size_t(depth) + (cache ? 2 : 0) +
+                                             (share.depth >= 0)));
   if (cache && capacity)
     capacity = 1u << (31 - __builtin_clz(capacity));
   if (capacity < kMaxMoves)
@@ -923,7 +1009,8 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
       config.fast_count && !config.materialize &&
       queue_size * sizeof(unsigned) <= 2ull * capacity * sizeof(Position);
   Buffer<unsigned> moves(queue ? queue_size : 0);
-  Buffer<Position> storage(batch + size_t(depth - (queue ? 3 : 1)) * capacity);
+  Buffer<Position> storage(
+      batch + size_t(depth - (queue ? 3 : 1) + (share.depth >= 0)) * capacity);
   Buffer<Position> scratch(cache ? capacity : 1);
   Buffer<Total> table(cache ? capacity * 2 : 1);
   // Sharing across batches pays off once the frontier outgrows one batch.
@@ -931,7 +1018,8 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   unsigned limit = 0;
   if ((config.leaf_tt > 0 || automatic) && cache && config.packed) {
     limit = LeafTable::affordable(
-        std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 27)));
+        std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 27)),
+        share.per_device);
     if (limit < capacity) {
       if (!automatic)
         throw std::runtime_error("insufficient memory for --leaf-tt");
@@ -940,15 +1028,16 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   }
   // Upper levels hold far fewer positions. Merging them completely removes
   // repeated work from every level below.
-  int levels = !limit ? 0 : queue ? std::clamp(depth - 8, 1, 4) : 1;
-  while (levels > 1 && !LeafTable::affordable(1, size_t(levels) * capacity))
+  int levels = !limit ? 0 : queue ? wanted_levels(depth) : 1;
+  while (levels > 1 && !LeafTable::affordable(1, share.per_device,
+                                              size_t(levels) * capacity))
     --levels;
   Buffer<unsigned> table_counts(std::max(levels, 1));
   Buffer<unsigned> order(0);
-  LeafTable tables[4] = {{table_counts.data, limit},
-                         {table_counts.data + 1, limit},
-                         {table_counts.data + 2, limit},
-                         {table_counts.data + 3, limit}};
+  LeafTable tables[4] = {{table_counts.data, limit, share.per_device},
+                         {table_counts.data + 1, limit, share.per_device},
+                         {table_counts.data + 2, limit, share.per_device},
+                         {table_counts.data + 3, limit, share.per_device}};
   Search traversal{storage.data + batch,
                    capacity,
                    threads,
@@ -962,7 +1051,9 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                    levels,
                    &order,
                    config.fast_count,
-                   moves.data};
+                   moves.data,
+                   true,
+                   share};
   auto begin = std::chrono::steady_clock::now();
   std::vector<Position> host(batch);
   for (size_t start = 0; start < boards.size(); start += batch) {
@@ -986,9 +1077,11 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
              "download totals");
   if (config.timing) {
     const auto elapsed = std::chrono::steady_clock::now() - begin;
-    std::cerr << "traversal: "
-              << std::chrono::duration<double, std::milli>(elapsed).count()
-              << " ms\n";
+    std::ostringstream line;
+    line << "traversal: "
+         << std::chrono::duration<double, std::milli>(elapsed).count()
+         << " ms\n";
+    std::cerr << line.str();
   }
   unsigned overflow;
   check_cuda(cudaMemcpy(&overflow, counters.data + 1, sizeof(unsigned),
@@ -998,13 +1091,98 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
     throw std::overflow_error("perft exceeds 128 bits");
   return result;
 }
+
+// Decides where workers divide the search. This must not depend on the memory
+// or progress of one device, or paths would be lost or counted twice.
+Share divide(int depth, const GpuConfig &config, bool split) {
+  Share share;
+  const bool queue =
+      !split && config.packed && config.fast_count && !config.materialize;
+  const bool tables = config.cache && !split && config.packed &&
+                      (config.leaf_tt > 0 ||
+                       (config.leaf_tt < 0 && queue && depth >= 8));
+  if (!tables) {
+    // Four plies give thousands of positions, enough for an even division.
+    share.depth = std::max(3, depth - 4);
+    share.range.waiting = false;
+  } else if (queue && wanted_levels(depth) >= 2) {
+    // The last table then receives parents with few children in common.
+    share.depth = 4;
+  } else {
+    // Only the last table remains. Equal positions meet on the same device.
+    share.depth = 3;
+    share.range.waiting = false;
+  }
+  return share;
+}
+
+std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
+                                      int depth, const GpuConfig &config,
+                                      bool split) {
+  const auto &devices = config.devices;
+  // Searches this shallow finish before a second device has started.
+  if (devices.size() < 2 || depth < 4 || boards.empty()) {
+    check_cuda(cudaSetDevice(devices.empty() ? 0 : devices[0]),
+               "select device");
+    return search(boards, depth, config, split);
+  }
+  if (!config.packed)
+    throw std::invalid_argument("several GPUs require packed positions");
+  const auto info = query_devices();
+  double speed = 0;
+  for (int device : devices)
+    speed += info.at(device).speed;
+  if (!(speed > 0))
+    throw std::runtime_error("cannot read GPU properties");
+
+  std::vector<std::vector<NodeCount>> results(devices.size());
+  std::vector<std::exception_ptr> errors(devices.size());
+  std::vector<std::thread> workers;
+  const Share base = divide(depth, config, split);
+  double done = 0;
+  unsigned first = 0;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    Share share = base;
+    done += info[devices[i]].speed;
+    share.range.first = first;
+    share.range.last = i + 1 == devices.size()
+                           ? 1u << 16
+                           : unsigned(done / speed * (1u << 16));
+    first = share.range.last;
+    share.per_device =
+        std::count(devices.begin(), devices.end(), devices[i]);
+    workers.emplace_back([&, i, share] {
+      try {
+        check_cuda(cudaSetDevice(devices[i]), "select device");
+        results[i] = search(boards, depth, config, split, share);
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+    });
+  }
+  for (auto &worker : workers)
+    worker.join();
+  for (const auto &error : errors)
+    if (error)
+      std::rethrow_exception(error);
+  auto total = std::move(results[0]);
+  for (size_t i = 1; i < results.size(); ++i)
+    for (size_t j = 0; j < total.size(); ++j) {
+      if (results[i][j] > ~NodeCount(0) - total[j])
+        throw std::overflow_error("perft exceeds 128 bits");
+      total[j] += results[i][j];
+    }
+  return total;
+}
 } // namespace
 std::vector<NodeCount> gpu_perft_batch(const std::vector<Board> &boards,
                                        int depth, const GpuConfig &config) {
-  return search(boards, depth, config, true);
+  return search_devices(boards, depth, config, true);
 }
 NodeCount gpu_perft_sum_bfs(const std::vector<Board> &boards, int depth,
                             const GpuConfig &config) {
-  return boards.empty() ? 0 : search(boards, depth, config, false).front();
+  return boards.empty()
+             ? 0
+             : search_devices(boards, depth, config, false).front();
 }
 } // namespace gpu_perft

@@ -75,6 +75,20 @@ CPU-only validation:
 ./build/gpu-perft --startpos --depth 5 --cpu
 ```
 
+Several GPUs:
+
+```bash
+./build/gpu-perft --startpos --depth 12 --gpus all
+./build/gpu-perft --startpos --depth 12 --gpus 0,2
+```
+
+`--gpus` takes `all` or a comma-separated list of CUDA device numbers. Without
+it only device 0 is used. All modes except `--no-packed` support several GPUs,
+and work is divided by cores times clock. Searches with fewer than four plies
+on the GPU use only the first device of the list. Repeating a number, as in
+`0,0`, starts several workers on one device. That is slower and only useful for
+testing. With `--timing` every worker prints its own traversal time.
+
 Run the GPU regression tests for totals and split mode with
 
 ```bash

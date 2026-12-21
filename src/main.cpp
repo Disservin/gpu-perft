@@ -1,11 +1,13 @@
 #include "chess.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -23,14 +25,39 @@ std::string decimal(gpu_perft::NodeCount n) {
 void print_usage() {
   std::cout
       << "Usage:\n"
-      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
-      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
+      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
+      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
 }
 
 std::string format_double(double value) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(3) << value;
   return out.str();
+}
+
+// Accepts "all" or comma-separated device numbers. Empty selects device 0.
+bool parse_gpus(const std::string& text, const std::vector<gpu_perft::DeviceInfo>& devices, std::vector<int>& out) {
+  if (text == "all") {
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+      if (devices[i].available) out.push_back(static_cast<int>(i));
+    }
+    return true;
+  }
+  if (text.empty()) {
+    out.push_back(0);
+    return true;
+  }
+  std::size_t begin = 0;
+  while (begin <= text.size()) {
+    const std::size_t end = std::min(text.find(',', begin), text.size());
+    const std::string item = text.substr(begin, end - begin);
+    if (item.empty() || item.size() > 4 || item.find_first_not_of("0123456789") != std::string::npos) return false;
+    const int id = std::stoi(item);
+    if (id >= static_cast<int>(devices.size()) || !devices[id].available) return false;
+    out.push_back(id);
+    begin = end + 1;
+  }
+  return true;
 }
 
 std::string format_rate(double nps) {
@@ -48,6 +75,7 @@ int main(int argc, char** argv) {
   bool use_startpos = false;
   bool split = false;
   int depth = -1;
+  std::string gpus;
   GpuConfig config;
 
   for (int i = 1; i < argc; ++i) {
@@ -80,6 +108,8 @@ int main(int argc, char** argv) {
       config.leaf_tt = 1;
     } else if (arg == "--no-leaf-tt") {
       config.leaf_tt = 0;
+    } else if (arg == "--gpus" && i + 1 < argc) {
+      gpus = argv[++i];
     } else if (arg == "--split-depth" && i + 1 < argc) {
       config.split_depth = std::stoi(argv[++i]);
     } else if (arg == "--launch-depth" && i + 1 < argc) {
@@ -125,12 +155,28 @@ int main(int argc, char** argv) {
   }
 
   if (config.enabled) {
-    const auto device = query_device_info();
-    if (!device.available) {
+    const auto devices = query_devices();
+    if (devices.empty() || !devices[0].available) {
       std::cerr << "No CUDA device available, use --cpu or run on a CUDA host\n";
       return 1;
     }
-    std::cout << "Device: " << device.name << " (sm_" << device.major << device.minor << ")\n";
+    if (!parse_gpus(gpus, devices, config.devices)) {
+      std::cerr << "--gpus expects \"all\" or a list of device numbers from 0 to "
+                << devices.size() - 1 << ", such as 0,1\n";
+      return 1;
+    }
+    if (config.devices.size() > 1 && !config.packed) {
+      std::cerr << "Several GPUs require packed positions\n";
+      return 1;
+    }
+    for (int id : config.devices) {
+      const auto& device = devices[id];
+      std::cout << (config.devices.size() > 1 ? "Device " + std::to_string(id) : "Device") << ": "
+                << device.name << " (sm_" << device.major << device.minor << ")\n";
+    }
+  } else if (!gpus.empty()) {
+    std::cerr << "--gpus cannot be combined with --cpu\n";
+    return 1;
   }
 
   try {

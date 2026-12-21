@@ -21,6 +21,8 @@ add_executable(gpu-perft
   src/gpu_perft.cu
 )
 
+find_package(Threads REQUIRED)
+target_link_libraries(gpu-perft PRIVATE Threads::Threads)
 target_include_directories(gpu-perft PRIVATE src)
 target_compile_features(gpu-perft PRIVATE cxx_std_20 cuda_std_20)
 
@@ -95,4 +97,20 @@ if(BUILD_TESTING)
   # Exceeds one batch of the shared table and uses large path weights.
   add_test(NAME gpu_depth10 COMMAND gpu-perft --startpos --depth 10)
   set_tests_properties(gpu_depth10 PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 69352859712417[^0-9]")
+endif()
+
+if(BUILD_TESTING)
+  # Several workers on one device take the same path as several devices.
+  set(multi_cached --depth 9)
+  set(multi_partitioned --depth 10)
+  set(multi_uncached --depth 8 --no-cache)
+  set(multi_split --depth 7 --split)
+  set(multi_cached_nodes 2439530234167)
+  set(multi_partitioned_nodes 69352859712417)
+  set(multi_uncached_nodes 84998978956)
+  set(multi_split_nodes 3195901860)
+  foreach(mode IN ITEMS cached partitioned uncached split)
+    add_test(NAME multi_gpu_${mode} COMMAND gpu-perft --startpos --gpus 0,0,0 ${multi_${mode}})
+    set_tests_properties(multi_gpu_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: ${multi_${mode}_nodes}[^0-9]")
+  endforeach()
 endif()

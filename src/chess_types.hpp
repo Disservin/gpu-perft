@@ -222,6 +222,9 @@ struct GpuConfig {
   int cpu_fallback_depth = 4;
   int threads_per_block = 128;
   int stack_size_bytes = 0;
+  // CUDA device indices, empty for the first device. A repeated index starts
+  // several workers on that device, which is useful for testing.
+  std::vector<int> devices;
 };
 
 struct FrontierEntry {
@@ -235,6 +238,8 @@ struct DeviceInfo {
   int major = 0;
   int minor = 0;
   std::size_t global_mem_bytes = 0;
+  // Cores times clock, used to divide work between unequal devices.
+  double speed = 0;
 };
 
 constexpr std::uint8_t CastleWhiteKing = 1 << 0;
