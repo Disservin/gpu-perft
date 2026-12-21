@@ -1,214 +1,242 @@
-#include "chess.hpp"
-
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "chess.hpp"
+#include "perft.hpp"
+
 namespace {
 
-std::string decimal(gpu_perft::NodeCount n) {
-  char digits[40];
-  auto end = digits + sizeof(digits);
-  auto it = end;
-  do {
-    *--it = char('0' + n % 10);
-    n /= 10;
-  } while (n);
-  return {it, end};
+using namespace gpu_perft;
+
+constexpr const char *kUsage =
+    R"(Usage:
+  gpu-perft [--startpos | --fen "<fen>"] --depth <n> [options]
+
+Options:
+  --split                    Print the count of every root move
+  --cpu                      Search on the CPU only
+  --gpus all|<id,id,...>     Devices to use, 0 by default
+  --cpu-fallback-depth <n>   Deepest search left to the CPU, 4 by default
+  --launch-depth <n>         Plies to search on the GPU, all by default
+  --no-cache                 Never merge equal positions
+  --leaf-tt, --no-leaf-tt    Force merging across batches on or off
+  --large-frontier           Allow larger batches
+  --packed, --no-packed      Select the move generator
+  --classic-count            Make every move of the last two plies
+  --materialize              Store boards instead of queueing moves
+  --threads <n>              CUDA block size, 128 by default
+  --stack-size <bytes>       CUDA stack size
+  --timing                   Print the traversal time
+  --help                     Print this text
+)";
+
+struct Options {
+  std::string fen = kStartPosFen;
+  int depth = -1;
+  bool help = false;
+  std::string gpus;
+  PerftConfig config;
+};
+
+struct UsageError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+int parse_int(const std::string &name, const std::string &text) {
+  try {
+    return std::stoi(text);
+  } catch (const std::logic_error &) {
+    throw UsageError(name + " expects a number");
+  }
 }
 
-void print_usage() {
-  std::cout
-      << "Usage:\n"
-      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--launch-depth <n>] [--cpu-fallback-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
-      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--launch-depth <n>] [--cpu-fallback-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
-}
+Options parse_options(int argc, char **argv) {
+  Options options;
+  PerftConfig &config = options.config;
+  GpuConfig &gpu = config.gpu;
 
-std::string format_double(double value) {
-  std::ostringstream out;
-  out << std::fixed << std::setprecision(3) << value;
-  return out.str();
+  const std::map<std::string, std::function<void()>> flags = {
+      {"--startpos", [] {}},
+      {"--split", [&] { config.split = true; }},
+      {"--cpu", [&] { config.use_gpu = false; }},
+      {"--no-cache", [&] { gpu.cache = false; }},
+      {"--leaf-tt", [&] { gpu.leaf_tables = LeafTables::On; }},
+      {"--no-leaf-tt", [&] { gpu.leaf_tables = LeafTables::Off; }},
+      {"--large-frontier", [&] { gpu.large_frontier = true; }},
+      {"--packed", [&] { gpu.packed = true; }},
+      {"--no-packed", [&] { gpu.packed = false; }},
+      {"--classic-count", [&] { gpu.fast_count = false; }},
+      {"--materialize", [&] { gpu.materialize = true; }},
+      {"--timing", [&] { gpu.timing = true; }},
+      {"--help", [&] { options.help = true; }},
+      {"-h", [&] { options.help = true; }},
+  };
+  const std::map<std::string, std::string *> strings = {
+      {"--fen", &options.fen},
+      {"--gpus", &options.gpus},
+  };
+  const std::map<std::string, int *> numbers = {
+      {"--depth", &options.depth},
+      {"--cpu-fallback-depth", &config.cpu_fallback_depth},
+      {"--launch-depth", &config.launch_depth},
+      {"--threads", &gpu.threads_per_block},
+      {"--stack-size", &gpu.stack_size_bytes},
+  };
+
+  for (int i = 1; i < argc && !options.help; ++i) {
+    const std::string arg = argv[i];
+    const bool has_value = i + 1 < argc;
+    if (const auto flag = flags.find(arg); flag != flags.end())
+      flag->second();
+    else if (const auto text = strings.find(arg);
+             text != strings.end() && has_value)
+      *text->second = argv[++i];
+    else if (const auto number = numbers.find(arg);
+             number != numbers.end() && has_value)
+      *number->second = parse_int(arg, argv[++i]);
+    else
+      throw UsageError("Unknown or incomplete argument: " + arg);
+  }
+
+  if (!options.help && options.depth < 0)
+    throw UsageError("--depth is required");
+  return options;
 }
 
 // Accepts "all" or comma-separated device numbers. Empty selects device 0.
-bool parse_gpus(const std::string& text, const std::vector<gpu_perft::DeviceInfo>& devices, std::vector<int>& out) {
+std::vector<int> parse_gpus(const std::string &text,
+                            const std::vector<DeviceInfo> &devices) {
+  std::vector<int> ids;
+  if (text.empty())
+    return {0};
   if (text == "all") {
-    for (std::size_t i = 0; i < devices.size(); ++i) {
-      if (devices[i].available) out.push_back(static_cast<int>(i));
-    }
-    return true;
+    for (std::size_t i = 0; i < devices.size(); ++i)
+      if (devices[i].available)
+        ids.push_back(int(i));
+    return ids;
   }
-  if (text.empty()) {
-    out.push_back(0);
-    return true;
+  std::istringstream items(text + ',');
+  for (std::string item; std::getline(items, item, ',');) {
+    const bool number =
+        !item.empty() && item.size() <= 4 &&
+        item.find_first_not_of("0123456789") == std::string::npos;
+    const std::size_t id = number ? std::stoul(item) : devices.size();
+    if (id >= devices.size() || !devices[id].available)
+      throw std::invalid_argument(
+          "--gpus expects \"all\" or a list of device numbers from 0 to " +
+          std::to_string(devices.size() - 1) + ", such as 0,1");
+    ids.push_back(int(id));
   }
-  std::size_t begin = 0;
-  while (begin <= text.size()) {
-    const std::size_t end = std::min(text.find(',', begin), text.size());
-    const std::string item = text.substr(begin, end - begin);
-    if (item.empty() || item.size() > 4 || item.find_first_not_of("0123456789") != std::string::npos) return false;
-    const int id = std::stoi(item);
-    if (id >= static_cast<int>(devices.size()) || !devices[id].available) return false;
-    out.push_back(id);
-    begin = end + 1;
+  return ids;
+}
+
+// Selects and prints the devices.
+void prepare_devices(const std::string &gpus, GpuConfig &config) {
+  const auto devices = query_devices();
+  if (devices.empty() || !devices[0].available)
+    throw std::runtime_error(
+        "No CUDA device available, use --cpu or run on a CUDA host");
+  config.devices = parse_gpus(gpus, devices);
+  const bool several = config.devices.size() > 1;
+  if (several && !config.packed)
+    throw std::invalid_argument("Several GPUs require packed positions");
+  for (const int id : config.devices) {
+    const DeviceInfo &device = devices[id];
+    std::cout << "Device" << (several ? " " + std::to_string(id) : "") << ": "
+              << device.name << " (sm_" << device.major << device.minor
+              << ")\n";
   }
-  return true;
+}
+
+std::string decimal(NodeCount n) {
+  std::string digits;
+  do {
+    digits += char('0' + int(n % 10));
+    n /= 10;
+  } while (n);
+  std::reverse(digits.begin(), digits.end());
+  return digits;
 }
 
 std::string format_rate(double nps) {
-  if (nps >= 1e12) return format_double(nps / 1e12) + " tnps";
-  if (nps >= 1e9) return format_double(nps / 1e9) + " bnps";
-  return format_double(nps / 1e6) + " mnps";
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(3);
+  if (nps >= 1e12)
+    out << nps / 1e12 << " tnps";
+  else if (nps >= 1e9)
+    out << nps / 1e9 << " bnps";
+  else
+    out << nps / 1e6 << " mnps";
+  return out.str();
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  using namespace gpu_perft;
-
-  std::string fen;
-  bool use_startpos = false;
-  bool split = false;
-  int depth = -1;
-  std::string gpus;
-  GpuConfig config;
-
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    if (arg == "--fen" && i + 1 < argc) {
-      fen = argv[++i];
-    } else if (arg == "--startpos") {
-      use_startpos = true;
-    } else if (arg == "--depth" && i + 1 < argc) {
-      depth = std::stoi(argv[++i]);
-    } else if (arg == "--split") {
-      split = true;
-    } else if (arg == "--cpu") {
-      config.enabled = false;
-    } else if (arg == "--no-cache") {
-      config.cache = false;
-    } else if (arg == "--packed") {
-      config.packed = true;
-    } else if (arg == "--classic-count") {
-      config.fast_count = false;
-    } else if (arg == "--materialize") {
-      config.materialize = true;
-    } else if (arg == "--timing") {
-      config.timing = true;
-    } else if (arg == "--no-packed") {
-      config.packed = false;
-    } else if (arg == "--large-frontier") {
-      config.large_frontier = true;
-    } else if (arg == "--leaf-tt") {
-      config.leaf_tt = 1;
-    } else if (arg == "--no-leaf-tt") {
-      config.leaf_tt = 0;
-    } else if (arg == "--gpus" && i + 1 < argc) {
-      gpus = argv[++i];
-    } else if (arg == "--launch-depth" && i + 1 < argc) {
-      config.launch_depth = std::stoi(argv[++i]);
-    } else if (arg == "--cpu-fallback-depth" && i + 1 < argc) {
-      config.cpu_fallback_depth = std::stoi(argv[++i]);
-    } else if (arg == "--threads" && i + 1 < argc) {
-      config.threads_per_block = std::stoi(argv[++i]);
-    } else if (arg == "--stack-size" && i + 1 < argc) {
-      config.stack_size_bytes = std::stoi(argv[++i]);
-    } else if (arg == "--help" || arg == "-h") {
-      print_usage();
-      return 0;
-    } else {
-      std::cerr << "Unknown or incomplete argument: " << arg << "\n";
-      print_usage();
-      return 1;
-    }
+void print_result(const PerftResult &result, const PerftConfig &config,
+                  double seconds) {
+  for (const auto &entry : result.split)
+    std::cout << move_to_uci(entry.move) << ": " << decimal(entry.nodes)
+              << "\n";
+  if (result.gpu_launch_depth > 0) {
+    std::cout << "gpu launch depth: " << result.gpu_launch_depth;
+    if (config.launch_depth <= 0)
+      std::cout << " (auto)";
+    if (result.cpu_prefix_depth > 0)
+      std::cout << ", cpu prefix depth: " << result.cpu_prefix_depth;
+    std::cout << "\n";
   }
+  const double nps = seconds > 0 ? double(result.nodes) / seconds : 0;
+  std::cout << "nodes: " << decimal(result.nodes) << "\n"
+            << "time: " << std::fixed << std::setprecision(3) << seconds
+            << " s\n"
+            << "nps: " << format_rate(nps) << "\n";
+}
 
-  if (config.leaf_tt > 0 && (!config.cache || !config.packed || split || !config.enabled)) {
-    std::cerr << "--leaf-tt requires packed, cached GPU totals\n";
-    return 1;
+void run(int argc, char **argv) {
+  Options options = parse_options(argc, argv);
+  if (options.help) {
+    std::cout << kUsage;
+    return;
   }
-  if (depth < 0) {
-    std::cerr << "--depth is required\n";
-    print_usage();
-    return 1;
-  }
-
-  if (fen.empty()) {
-    if (!use_startpos) {
-      use_startpos = true;
-    }
-    fen = kStartPosFen;
-  }
+  PerftConfig &config = options.config;
+  if (config.gpu.leaf_tables == LeafTables::On &&
+      (!config.use_gpu || config.split || !config.gpu.cache ||
+       !config.gpu.packed))
+    throw std::invalid_argument("--leaf-tt requires packed, cached GPU totals");
+  if (!config.use_gpu && !options.gpus.empty())
+    throw std::invalid_argument("--gpus cannot be combined with --cpu");
 
   Board board;
   std::string error;
-  if (!parse_fen(fen, board, error)) {
-    std::cerr << "FEN parse error: " << error << "\n";
-    return 1;
-  }
+  if (!parse_fen(options.fen, board, error))
+    throw std::invalid_argument("FEN parse error: " + error);
+  if (config.use_gpu)
+    prepare_devices(options.gpus, config.gpu);
 
-  if (config.enabled) {
-    const auto devices = query_devices();
-    if (devices.empty() || !devices[0].available) {
-      std::cerr << "No CUDA device available, use --cpu or run on a CUDA host\n";
-      return 1;
-    }
-    if (!parse_gpus(gpus, devices, config.devices)) {
-      std::cerr << "--gpus expects \"all\" or a list of device numbers from 0 to "
-                << devices.size() - 1 << ", such as 0,1\n";
-      return 1;
-    }
-    if (config.devices.size() > 1 && !config.packed) {
-      std::cerr << "Several GPUs require packed positions\n";
-      return 1;
-    }
-    for (int id : config.devices) {
-      const auto& device = devices[id];
-      std::cout << (config.devices.size() > 1 ? "Device " + std::to_string(id) : "Device") << ": "
-                << device.name << " (sm_" << device.major << device.minor << ")\n";
-    }
-  } else if (!gpus.empty()) {
-    std::cerr << "--gpus cannot be combined with --cpu\n";
-    return 1;
-  }
+  const auto start = std::chrono::steady_clock::now();
+  const PerftResult result = run_perft(board, options.depth, config);
+  const std::chrono::duration<double> elapsed =
+      std::chrono::steady_clock::now() - start;
+  print_result(result, config, elapsed.count());
+}
 
+} // namespace
+
+int main(int argc, char **argv) {
   try {
-    const auto start = std::chrono::steady_clock::now();
-    const auto result = run_perft(board, depth, split, config);
-    const auto end = std::chrono::steady_clock::now();
-
-    const double elapsed = std::chrono::duration<double>(end - start).count();
-    const double nps = elapsed > 0.0 ? static_cast<double>(result.nodes) / elapsed : 0.0;
-
-    if (split) {
-      for (const auto& entry : result.split) {
-        std::cout << move_to_uci(entry.move) << ": " << decimal(entry.nodes) << "\n";
-      }
-    }
-
-    if (config.enabled && !split && result.gpu_launch_depth > 0) {
-      std::cout << "gpu launch depth: " << result.gpu_launch_depth;
-      if (result.gpu_launch_depth_auto) {
-        std::cout << " (auto)";
-      }
-      if (result.gpu_prefix_depth > 0) {
-        std::cout << ", cpu prefix depth: " << result.gpu_prefix_depth;
-      }
-      std::cout << "\n";
-    }
-
-    std::cout << "nodes: " << decimal(result.nodes) << "\n";
-    std::cout << "time: " << format_double(elapsed) << " s\n";
-    std::cout << "nps: " << format_rate(nps) << "\n";
-  } catch (const std::exception& ex) {
-    std::cerr << "perft failed: " << ex.what() << "\n";
-    return 1;
+    run(argc, argv);
+    return 0;
+  } catch (const UsageError &error) {
+    std::cerr << error.what() << "\n" << kUsage;
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << "\n";
   }
-
-  return 0;
+  return 1;
 }

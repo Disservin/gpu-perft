@@ -1,145 +1,99 @@
 #include "chess.hpp"
-#include "chess_movegen.hpp"
 
 #include <cctype>
-#include <cstdlib>
 #include <sstream>
+
+#include "chess_movegen.hpp"
 
 namespace gpu_perft {
 
 namespace {
 
-Piece piece_from_char(char c) {
-  switch (static_cast<char>(std::tolower(static_cast<unsigned char>(c)))) {
-    case 'p': return Pawn;
-    case 'n': return Knight;
-    case 'b': return Bishop;
-    case 'r': return Rook;
-    case 'q': return Queen;
-    case 'k': return King;
-    default: return NoPiece;
-  }
-}
+constexpr std::string_view kPieceLetters = "pnbrqk";
+constexpr std::string_view kCastlingLetters = "KQkq";
 
-char promotion_piece_to_char(Piece piece) {
-  switch (piece) {
-    case Knight: return 'n';
-    case Bishop: return 'b';
-    case Rook: return 'r';
-    case Queen: return 'q';
-    default: return 'q';
-  }
-}
-
-void append_square(std::string& out, int square) {
-  out += static_cast<char>('a' + file_of(square));
-  out += static_cast<char>('1' + rank_of(square));
-}
-
-}  // namespace
-
-bool parse_fen(std::string_view fen, Board& board, std::string& error) {
-  board = Board{};
-
-  std::istringstream stream{std::string(fen)};
-  std::string placement;
-  std::string side_to_move;
-  std::string castling;
-  std::string ep_square;
-  std::string halfmove;
-  std::string fullmove;
-
-  if (!(stream >> placement >> side_to_move >> castling >> ep_square)) {
-    error = "FEN must contain at least board, side, castling, and ep fields";
-    return false;
-  }
-  stream >> halfmove >> fullmove;
-
+const char *parse_placement(const std::string &placement, Board &board) {
   int rank = 7;
   int file = 0;
-  for (char c : placement) {
+  for (const char c : placement) {
+    const auto letter = static_cast<unsigned char>(c);
     if (c == '/') {
-      if (file != 8 || rank == 0) {
-        error = "Invalid board layout in FEN";
-        return false;
-      }
+      if (file != 8 || rank == 0)
+        return "Invalid board layout in FEN";
       --rank;
       file = 0;
-      continue;
-    }
-    if (std::isdigit(static_cast<unsigned char>(c))) {
+    } else if (std::isdigit(letter)) {
       file += c - '0';
-      if (file > 8) {
-        error = "Too many squares in FEN rank";
-        return false;
-      }
-      continue;
+      if (file > 8)
+        return "Too many squares in FEN rank";
+    } else {
+      const auto piece = kPieceLetters.find(char(std::tolower(letter)));
+      if (piece == std::string_view::npos || file >= 8)
+        return "Invalid piece placement in FEN";
+      const Color color = std::isupper(letter) ? White : Black;
+      board.pieces[color][piece] |= bit(rank * 8 + file);
+      ++file;
     }
-
-    const auto piece = piece_from_char(c);
-    if (piece == NoPiece || file >= 8 || rank < 0) {
-      error = "Invalid piece placement in FEN";
-      return false;
-    }
-
-    const auto color = std::isupper(static_cast<unsigned char>(c)) ? White : Black;
-    board.pieces[color][piece] |= bit(rank * 8 + file);
-    ++file;
   }
+  return rank == 0 && file == 8 ? nullptr : "Incomplete board layout in FEN";
+}
 
-  if (rank != 0 || file != 8) {
-    error = "Incomplete board layout in FEN";
-    return false;
-  }
+// Returns an error message, or null on success.
+const char *parse_fields(std::string_view fen, Board &board) {
+  std::istringstream stream{std::string(fen)};
+  std::string placement, side, castling, ep;
+  if (!(stream >> placement >> side >> castling >> ep))
+    return "FEN must contain at least board, side, castling, and ep fields";
 
-  if (side_to_move == "w") {
-    board.side_to_move = White;
-  } else if (side_to_move == "b") {
-    board.side_to_move = Black;
-  } else {
-    error = "Invalid side to move in FEN";
-    return false;
-  }
+  if (const char *error = parse_placement(placement, board))
+    return error;
 
-  board.castling_rights = 0;
+  if (side != "w" && side != "b")
+    return "Invalid side to move in FEN";
+  board.side_to_move = side == "w" ? White : Black;
+
   if (castling != "-") {
-    for (char c : castling) {
-      switch (c) {
-        case 'K': board.castling_rights |= CastleWhiteKing; break;
-        case 'Q': board.castling_rights |= CastleWhiteQueen; break;
-        case 'k': board.castling_rights |= CastleBlackKing; break;
-        case 'q': board.castling_rights |= CastleBlackQueen; break;
-        default:
-          error = "Invalid castling rights in FEN";
-          return false;
-      }
+    for (const char c : castling) {
+      const auto right = kCastlingLetters.find(c);
+      if (right == std::string_view::npos)
+        return "Invalid castling rights in FEN";
+      board.castling_rights |= 1 << right;
     }
   }
 
-  board.ep_square = kNoSquare;
-  if (ep_square != "-") {
-    if (ep_square.size() != 2 || ep_square[0] < 'a' || ep_square[0] > 'h' || ep_square[1] < '1' || ep_square[1] > '8') {
-      error = "Invalid en passant square in FEN";
-      return false;
-    }
-    board.ep_square = static_cast<std::int8_t>((ep_square[1] - '1') * 8 + (ep_square[0] - 'a'));
+  if (ep != "-") {
+    if (ep.size() != 2 || ep[0] < 'a' || ep[0] > 'h' || ep[1] < '1' ||
+        ep[1] > '8')
+      return "Invalid en passant square in FEN";
+    board.ep_square = std::int8_t((ep[1] - '1') * 8 + (ep[0] - 'a'));
   }
 
-  board.halfmove_clock = halfmove.empty() ? 0 : static_cast<std::uint16_t>(std::strtoul(halfmove.c_str(), nullptr, 10));
-  board.fullmove_number = fullmove.empty() ? 1 : static_cast<std::uint16_t>(std::strtoul(fullmove.c_str(), nullptr, 10));
-  recompute_occupancy(board);
-  return true;
+  update_occupancy(board);
+  return nullptr;
+}
+
+void append_square(std::string &out, int square) {
+  out += char('a' + file_of(square));
+  out += char('1' + rank_of(square));
+}
+
+} // namespace
+
+bool parse_fen(std::string_view fen, Board &board, std::string &error) {
+  board = Board{};
+  const char *message = parse_fields(fen, board);
+  if (message)
+    error = message;
+  return !message;
 }
 
 std::string move_to_uci(Move move) {
   std::string out;
-  out.reserve(5);
   append_square(out, move.from());
   append_square(out, move.to());
-  if (move.is_promotion()) {
-    out += promotion_piece_to_char(move.promotion_piece());
-  }
+  if (move.is_promotion())
+    out += kPieceLetters[move.promotion_piece()];
   return out;
 }
 
-}  // namespace gpu_perft
+} // namespace gpu_perft

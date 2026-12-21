@@ -1,7 +1,6 @@
 // Compares the leaf counters against ordinary move generation on random games.
 #include "chess.hpp"
 #include "chess_bulk.hpp"
-#include "chess_position.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -84,18 +83,18 @@ int main(int argc, char **argv) {
         int expected = 0;
         for (int i = 0; i < n; ++i)
           expected += count_legal_moves(make_move(board, moves[i]));
-        if (int(p.reverse().replies()) != n) {
+        if (int(count_replies(p.reverse())) != n) {
           std::printf("reply count %u, expected %d, %s\n",
-                      p.reverse().replies(), n, board_to_fen(board).c_str());
+                      count_replies(p.reverse()), n,
+                      board_to_fen(board).c_str());
           return 1;
         }
         std::vector<Move> rest;
-        const int regular = count_regular(
-            p.a, p.b, p.c, p.white, (p.state >> 1) & 15, int(p.state >> 5) - 1,
-            [&](Move m) { rest.push_back(m); });
+        const int regular =
+            count_regular(p, [&](Move m) { rest.push_back(m); });
         int actual = regular;
         for (Move m : rest)
-          actual += p.advance(m).replies();
+          actual += count_replies(p.advance(m));
         if (actual != expected) {
           std::printf("two plies %d, expected %d (%zu irregular of %d), %s\n",
                       actual, expected, rest.size(), n,

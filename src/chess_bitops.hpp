@@ -4,85 +4,75 @@
 
 namespace gpu_perft {
 
+constexpr Bitboard kRank1 = 0x00000000000000FFULL;
+constexpr Bitboard kRank2 = kRank1 << 8;
+constexpr Bitboard kRank3 = kRank1 << 16;
+constexpr Bitboard kRank6 = kRank1 << 40;
+constexpr Bitboard kRank8 = kRank1 << 56;
+
+constexpr Bitboard kFileA = 0x0101010101010101ULL;
+constexpr Bitboard kFileH = kFileA << 7;
+
+// Destinations that remain after a step east or west wraps around the board.
+constexpr Bitboard kAnywhere = ~Bitboard(0);
+constexpr Bitboard kNotA = ~kFileA, kNotAB = ~(kFileA | kFileA << 1);
+constexpr Bitboard kNotH = ~kFileH, kNotGH = ~(kFileH | kFileH >> 1);
+
 GPU_PERFT_HD_INLINE constexpr Bitboard bit(int square) {
-  return Bitboard{1} << square;
+  return Bitboard(1) << square;
 }
+GPU_PERFT_HD_INLINE constexpr int rank_of(int square) { return square >> 3; }
+GPU_PERFT_HD_INLINE constexpr int file_of(int square) { return square & 7; }
 
-GPU_PERFT_HD_INLINE constexpr int rank_of(int square) {
-  return square >> 3;
-}
-
-GPU_PERFT_HD_INLINE constexpr int file_of(int square) {
-  return square & 7;
-}
-
-GPU_PERFT_HD_INLINE constexpr bool on_board(int square) {
-  return square >= 0 && square < kBoardSquares;
-}
-
-GPU_PERFT_HD_INLINE int first_square(Bitboard bb) {
+GPU_PERFT_HD_INLINE int first_square(Bitboard set) {
 #if defined(__CUDA_ARCH__)
-  return __ffsll(static_cast<long long>(bb)) - 1;
+  return __ffsll(static_cast<long long>(set)) - 1;
 #else
-  return __builtin_ctzll(bb);
+  return __builtin_ctzll(set);
 #endif
 }
 
-GPU_PERFT_HD_INLINE int pop_lsb(Bitboard& bb) {
-  const int square = first_square(bb);
-  bb &= bb - 1;
+GPU_PERFT_HD_INLINE int pop_first(Bitboard &set) {
+  const int square = first_square(set);
+  set &= set - 1;
   return square;
 }
 
-GPU_PERFT_HD_INLINE int popcount(Bitboard bb) {
+GPU_PERFT_HD_INLINE int popcount(Bitboard set) {
 #if defined(__CUDA_ARCH__)
-  return __popcll(bb);
+  return __popcll(set);
 #else
-  return __builtin_popcountll(bb);
+  return __builtin_popcountll(set);
 #endif
 }
 
-// Bitboard shift utilities (Kogge-Stone / Ankan-style)
-GPU_PERFT_HD_INLINE constexpr Bitboard north_one(Bitboard bb) {
-  return bb << 8;
+// Mirrors ranks while preserving files.
+GPU_PERFT_HD_INLINE Bitboard flip_ranks(Bitboard set) {
+#if defined(__CUDA_ARCH__)
+  return (Bitboard(__byte_perm(unsigned(set), 0, 0x0123)) << 32) |
+         __byte_perm(unsigned(set >> 32), 0, 0x0123);
+#else
+  return __builtin_bswap64(set);
+#endif
 }
 
-GPU_PERFT_HD_INLINE constexpr Bitboard south_one(Bitboard bb) {
-  return bb >> 8;
+GPU_PERFT_HD_INLINE constexpr Bitboard east_one(Bitboard set) {
+  return (set << 1) & kNotA;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard west_one(Bitboard set) {
+  return (set >> 1) & kNotH;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard north_east_one(Bitboard set) {
+  return (set << 9) & kNotA;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard north_west_one(Bitboard set) {
+  return (set << 7) & kNotH;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard south_east_one(Bitboard set) {
+  return (set >> 7) & kNotA;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard south_west_one(Bitboard set) {
+  return (set >> 9) & kNotH;
 }
 
-GPU_PERFT_HD_INLINE constexpr Bitboard east_one(Bitboard bb) {
-  return (bb << 1) & ~Bitboard{0x0101010101010101ULL};  // ~file A
-}
-
-GPU_PERFT_HD_INLINE constexpr Bitboard west_one(Bitboard bb) {
-  return (bb >> 1) & ~Bitboard{0x8080808080808080ULL};  // ~file H
-}
-
-GPU_PERFT_HD_INLINE constexpr Bitboard north_east_one(Bitboard bb) {
-  return (bb << 9) & ~Bitboard{0x0101010101010101ULL};  // ~file A
-}
-
-GPU_PERFT_HD_INLINE constexpr Bitboard north_west_one(Bitboard bb) {
-  return (bb << 7) & ~Bitboard{0x8080808080808080ULL};  // ~file H
-}
-
-GPU_PERFT_HD_INLINE constexpr Bitboard south_east_one(Bitboard bb) {
-  return (bb >> 7) & ~Bitboard{0x0101010101010101ULL};  // ~file A
-}
-
-GPU_PERFT_HD_INLINE constexpr Bitboard south_west_one(Bitboard bb) {
-  return (bb >> 9) & ~Bitboard{0x8080808080808080ULL};  // ~file H
-}
-
-// Rank/file masks
-constexpr Bitboard kRank1 = 0x00000000000000FFULL;
-constexpr Bitboard kRank2 = 0x000000000000FF00ULL;
-constexpr Bitboard kRank3 = 0x0000000000FF0000ULL;
-constexpr Bitboard kRank6 = 0x0000FF0000000000ULL;
-constexpr Bitboard kRank8 = 0xFF00000000000000ULL;
-
-constexpr Bitboard kFileA = 0x0101010101010101ULL;
-constexpr Bitboard kFileH = 0x8080808080808080ULL;
-
-}  // namespace gpu_perft
+} // namespace gpu_perft
