@@ -79,10 +79,7 @@ GPU_PERFT_HD_INLINE constexpr Bitboard south_west_one(Bitboard bb) {
 constexpr Bitboard kRank1 = 0x00000000000000FFULL;
 constexpr Bitboard kRank2 = 0x000000000000FF00ULL;
 constexpr Bitboard kRank3 = 0x0000000000FF0000ULL;
-constexpr Bitboard kRank4 = 0x00000000FF000000ULL;
-constexpr Bitboard kRank5 = 0x000000FF00000000ULL;
 constexpr Bitboard kRank6 = 0x0000FF0000000000ULL;
-constexpr Bitboard kRank7 = 0x00FF000000000000ULL;
 constexpr Bitboard kRank8 = 0xFF00000000000000ULL;
 
 constexpr Bitboard kFileA = 0x0101010101010101ULL;

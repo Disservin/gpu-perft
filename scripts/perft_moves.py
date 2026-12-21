@@ -28,11 +28,6 @@ def parse_args() -> argparse.Namespace:
         default="./build/gpu-perft",
         help="gpu-perft binary path (default: ./build/gpu-perft)",
     )
-    parser.add_argument(
-        "--no-build",
-        action="store_true",
-        help="Ignored for compatibility with perft_debug.py",
-    )
     return parser.parse_args()
 
 

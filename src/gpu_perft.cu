@@ -69,7 +69,6 @@ std::vector<DeviceInfo> query_devices() {
     info.name = prop.name;
     info.major = prop.major;
     info.minor = prop.minor;
-    info.global_mem_bytes = prop.totalGlobalMem;
     int clock = 0;
     if (cudaDeviceGetAttribute(&clock, cudaDevAttrClockRate, i) != cudaSuccess ||
         clock <= 0)

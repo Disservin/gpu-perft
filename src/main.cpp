@@ -25,8 +25,8 @@ std::string decimal(gpu_perft::NodeCount n) {
 void print_usage() {
   std::cout
       << "Usage:\n"
-      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
-      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
+      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--launch-depth <n>] [--cpu-fallback-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
+      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt|--no-leaf-tt] [--classic-count] [--materialize] [--timing] [--gpus all|<id,id,...>] [--launch-depth <n>] [--cpu-fallback-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
 }
 
 std::string format_double(double value) {
@@ -110,8 +110,6 @@ int main(int argc, char** argv) {
       config.leaf_tt = 0;
     } else if (arg == "--gpus" && i + 1 < argc) {
       gpus = argv[++i];
-    } else if (arg == "--split-depth" && i + 1 < argc) {
-      config.split_depth = std::stoi(argv[++i]);
     } else if (arg == "--launch-depth" && i + 1 < argc) {
       config.launch_depth = std::stoi(argv[++i]);
     } else if (arg == "--cpu-fallback-depth" && i + 1 < argc) {

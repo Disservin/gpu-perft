@@ -117,10 +117,6 @@ GPU_PERFT_HD_INLINE Bitboard kogge_stone_rook_attacks(Bitboard rooks, Bitboard e
          east_attacks(rooks, empty) | west_attacks(rooks, empty);
 }
 
-GPU_PERFT_HD_INLINE Bitboard kogge_stone_queen_attacks(Bitboard queens, Bitboard empty) {
-  return kogge_stone_rook_attacks(queens, empty) | kogge_stone_bishop_attacks(queens, empty);
-}
-
 GPU_PERFT_HD_INLINE Bitboard bishop_attacks_fast(int square, Bitboard occupied) {
 #if defined(__CUDA_ARCH__)
   return kogge_stone_bishop_attacks(bit(square), ~occupied);
@@ -134,14 +130,6 @@ GPU_PERFT_HD_INLINE Bitboard rook_attacks_fast(int square, Bitboard occupied) {
   return kogge_stone_rook_attacks(bit(square), ~occupied);
 #else
   return rook_attacks(square, occupied);
-#endif
-}
-
-GPU_PERFT_HD_INLINE Bitboard queen_attacks_fast(int square, Bitboard occupied) {
-#if defined(__CUDA_ARCH__)
-  return kogge_stone_queen_attacks(bit(square), ~occupied);
-#else
-  return queen_attacks(square, occupied);
 #endif
 }
 
@@ -164,18 +152,6 @@ GPU_PERFT_HD_INLINE Bitboard multi_rook_attacks(Bitboard rooks, Bitboard occupie
   Bitboard attacks = 0;
   while (rooks) {
     attacks |= rook_attacks(pop_lsb(rooks), occupied);
-  }
-  return attacks;
-#endif
-}
-
-GPU_PERFT_HD_INLINE Bitboard multi_queen_attacks(Bitboard queens, Bitboard occupied) {
-#if defined(__CUDA_ARCH__)
-  return kogge_stone_queen_attacks(queens, ~occupied);
-#else
-  Bitboard attacks = 0;
-  while (queens) {
-    attacks |= queen_attacks(pop_lsb(queens), occupied);
   }
   return attacks;
 #endif

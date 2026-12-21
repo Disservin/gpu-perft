@@ -1,7 +1,6 @@
 #include "chess_sliders.hpp"
 
 #include <array>
-#include <bit>
 #include <vector>
 
 namespace gpu_perft {
@@ -96,26 +95,7 @@ const SliderTables& slider_tables() {
   return tables;
 }
 
-static_assert(kRookSliderLookupTableSize == 102400, "Unexpected rook slider table size");
-static_assert(kBishopSliderLookupTableSize == 5248, "Unexpected bishop slider table size");
-
 }  // namespace
-
-const SliderEntry* rook_slider_entries_host() {
-  return slider_tables().rook_entries.data();
-}
-
-const SliderEntry* bishop_slider_entries_host() {
-  return slider_tables().bishop_entries.data();
-}
-
-const Bitboard* rook_slider_lookup_host() {
-  return slider_tables().rook_lookup.data();
-}
-
-const Bitboard* bishop_slider_lookup_host() {
-  return slider_tables().bishop_lookup.data();
-}
 
 Bitboard rook_attacks_lookup(int square, Bitboard occupied) {
   const auto& tables = slider_tables();

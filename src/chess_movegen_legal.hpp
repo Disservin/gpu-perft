@@ -21,8 +21,6 @@ struct MoveGenerationContext {
   Bitboard pinned = 0;
   Bitboard threatened = 0;
 
-  GPU_PERFT_HD_INLINE Bitboard promotion_rank() const { return color == White ? kRank8 : kRank1; }
-  GPU_PERFT_HD_INLINE Bitboard checking_rank_double_push() const { return color == White ? kRank3 : kRank6; }
   GPU_PERFT_HD_INLINE Bitboard ep_target() const { return board->ep_square == kNoSquare ? 0 : bit(board->ep_square); }
   GPU_PERFT_HD_INLINE const Board& board_ref() const { return *board; }
 };
@@ -447,7 +445,7 @@ GPU_PERFT_HD_INLINE void generate_moves_out_of_check(
     const Bitboard pawn = pinned_pawns & -pinned_pawns;
     const int pawn_sq = first_square(pawn);
     const Bitboard line = squares_in_line(pawn_sq, king_sq);
-    Bitboard dst = forward_one(color, pawn);
+    Bitboard dst = forward_one<color>(pawn);
     dst &= line;
     dst &= ~all_pieces;
     if (dst) {
@@ -455,7 +453,7 @@ GPU_PERFT_HD_INLINE void generate_moves_out_of_check(
       if (push) {
         detail::append_attacks_as_moves(push, pawn_sq, out_moves, count, board, color, true, color == White ? 7 : 0);
       }
-      Bitboard dst2 = forward_one(color, dst & checking_rank_double_push);
+      Bitboard dst2 = forward_one<color>(dst & checking_rank_double_push);
       dst2 &= safe_squares;
       dst2 &= ~all_pieces;
       if (dst2) {
@@ -554,7 +552,6 @@ GPU_PERFT_HD_INLINE int generate_legal_moves(const Board& board, Output out_move
   }
 
   const Bitboard checking_rank_double_push = double_push_rank<color>();
-  const Bitboard promotion_mask = promotion_rank<color>();
   Bitboard ep_target = ctx.ep_target();
   if (ep_target) {
     const Bitboard ep_captured = backward_one<color>(ep_target);
@@ -692,59 +689,12 @@ GPU_PERFT_HD_INLINE int generate_legal_moves(const Board& board, Output out_move
 
 }  // namespace detail
 
-GPU_PERFT_HD_INLINE Bitboard find_pinned_pieces(const Board& board, Color color, int king_sq) {
-  return detail::find_pinned_pieces(board, color, king_sq);
-}
-
-GPU_PERFT_HD_INLINE Bitboard find_attacked_squares(
-    const Board& board, Color by_color, Bitboard empty_squares, Bitboard my_king) {
-  return detail::find_attacked_squares(board, by_color, empty_squares, my_king);
-}
-
-GPU_PERFT_HD_INLINE void push_move(
-    Move* out_moves,
-    int& count,
-    int from,
-    int to,
-    std::uint8_t flags,
-    std::uint8_t promotion = NoPiece) {
-  detail::push_move(out_moves, count, from, to, flags, promotion);
-}
-
-GPU_PERFT_HD_INLINE void append_attacks_as_moves(
-    Bitboard attacks,
-    int from,
-    Move* out_moves,
-    int& count,
-    const Board& board,
-    Color color,
-    bool is_pawn = false,
-    int promotion_rank = -1) {
-  detail::append_attacks_as_moves(attacks, from, out_moves, count, board, color, is_pawn, promotion_rank);
-}
-
-GPU_PERFT_HD_INLINE int count_moves_out_of_check(const detail::CheckContext& ctx) {
-  switch (ctx.movegen.color) {
-    case White: return detail::count_moves_out_of_check<White>(ctx);
-    case Black: return detail::count_moves_out_of_check<Black>(ctx);
-  }
-  return 0;
-}
-
 GPU_PERFT_HD_INLINE int count_legal_moves(const Board& board) {
   switch (static_cast<Color>(board.side_to_move)) {
     case White: return detail::count_legal_moves<White>(board);
     case Black: return detail::count_legal_moves<Black>(board);
   }
   return 0;
-}
-
-GPU_PERFT_HD_INLINE void generate_moves_out_of_check(
-    const detail::CheckContext& ctx, Move* out_moves, int& count) {
-  switch (ctx.movegen.color) {
-    case White: detail::generate_moves_out_of_check<White>(ctx, out_moves, count); return;
-    case Black: detail::generate_moves_out_of_check<Black>(ctx, out_moves, count); return;
-  }
 }
 
 GPU_PERFT_HD_INLINE int generate_legal_moves(const Board& board, Move* out_moves) {

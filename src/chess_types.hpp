@@ -85,20 +85,6 @@ struct Move {
     return static_cast<MoveKind>((value >> 12) & 0x0F);
   }
 
-  GPU_PERFT_HD_INLINE constexpr bool is_capture() const {
-    switch (kind()) {
-      case MoveCapture:
-      case MoveEnPassant:
-      case MovePromoCaptureKnight:
-      case MovePromoCaptureBishop:
-      case MovePromoCaptureRook:
-      case MovePromoCaptureQueen:
-        return true;
-      default:
-        return false;
-    }
-  }
-
   GPU_PERFT_HD_INLINE constexpr bool is_promotion() const {
     return kind() >= MovePromoKnight;
   }
@@ -217,7 +203,6 @@ struct GpuConfig {
   bool timing = false;
   bool large_frontier = false;
   int leaf_tt = -1;  // -1 selects it automatically
-  int split_depth = 4;
   int launch_depth = 0;
   int cpu_fallback_depth = 4;
   int threads_per_block = 128;
@@ -227,17 +212,11 @@ struct GpuConfig {
   std::vector<int> devices;
 };
 
-struct FrontierEntry {
-  Board board{};
-  std::uint32_t root_index = 0;
-};
-
 struct DeviceInfo {
   bool available = false;
   std::string name;
   int major = 0;
   int minor = 0;
-  std::size_t global_mem_bytes = 0;
   // Cores times clock, used to divide work between unequal devices.
   double speed = 0;
 };

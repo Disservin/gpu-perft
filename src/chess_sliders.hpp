@@ -12,14 +12,6 @@ struct SliderEntry {
   std::uint8_t bits = 0;
 };
 
-constexpr std::size_t kRookSliderLookupTableSize = 102400;
-constexpr std::size_t kBishopSliderLookupTableSize = 5248;
-
-const SliderEntry* rook_slider_entries_host();
-const SliderEntry* bishop_slider_entries_host();
-const Bitboard* rook_slider_lookup_host();
-const Bitboard* bishop_slider_lookup_host();
-
 #if defined(__CUDACC__)
 struct Lines { Bitboard rank, file, diagonal, anti; };
 // The engine has a single CUDA translation unit, which owns these tables.
@@ -111,10 +103,6 @@ GPU_PERFT_HD_INLINE Bitboard bishop_attacks(int square, Bitboard occupied) {
 #else
   return bishop_attacks_lookup(square, occupied);
 #endif
-}
-
-GPU_PERFT_HD_INLINE Bitboard queen_attacks(int square, Bitboard occupied) {
-  return rook_attacks(square, occupied) | bishop_attacks(square, occupied);
 }
 
 }  // namespace gpu_perft

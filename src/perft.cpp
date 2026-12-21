@@ -12,33 +12,18 @@ NodeCount perft_after_move(const Board& board, Move move, int depth) {
   return perft_cpu(make_move(board, move), depth - 1);
 }
 
-void build_frontier_impl(const Board& board, int remaining_depth, std::uint32_t root_index, std::vector<FrontierEntry>& out) {
-  if (remaining_depth == 0) {
-    out.push_back(FrontierEntry{board, root_index});
+// Appends every position reached after exactly `plies` moves.
+void build_frontier(const Board& board, int plies, std::vector<Board>& out) {
+  if (plies == 0) {
+    out.push_back(board);
     return;
   }
 
   Move moves[kMaxMoves];
   const int move_count = generate_legal_moves(board, moves);
-  if (remaining_depth == 1) {
-    for (int i = 0; i < move_count; ++i) {
-      out.push_back(FrontierEntry{make_move(board, moves[i]), root_index});
-    }
-    return;
-  }
-
   for (int i = 0; i < move_count; ++i) {
-    build_frontier_impl(make_move(board, moves[i]), remaining_depth - 1, root_index, out);
+    build_frontier(make_move(board, moves[i]), plies - 1, out);
   }
-}
-
-std::vector<Board> collect_boards(const std::vector<FrontierEntry>& frontier) {
-  std::vector<Board> boards;
-  boards.reserve(frontier.size());
-  for (const auto& entry : frontier) {
-    boards.push_back(entry.board);
-  }
-  return boards;
 }
 
 }  // namespace
@@ -69,29 +54,6 @@ NodeCount perft_cpu(const Board& board, int depth) {
   return total;
 }
 
-std::vector<FrontierEntry> build_frontier(const Board& board, int split_depth) {
-  std::vector<FrontierEntry> frontier;
-  build_frontier_impl(board, split_depth, 0, frontier);
-  return frontier;
-}
-
-std::vector<FrontierEntry> build_frontier_for_roots(const Board& board, int depth, std::vector<Move>& root_moves) {
-  Move moves[kMaxMoves];
-  const int move_count = generate_legal_moves(board, moves);
-  root_moves.assign(moves, moves + move_count);
-
-  std::vector<FrontierEntry> frontier;
-  for (int i = 0; i < move_count; ++i) {
-    const Board child = make_move(board, moves[i]);
-    if (depth <= 1) {
-      frontier.push_back(FrontierEntry{child, static_cast<std::uint32_t>(i)});
-    } else {
-      build_frontier_impl(child, depth - 1, static_cast<std::uint32_t>(i), frontier);
-    }
-  }
-  return frontier;
-}
-
 PerftResult run_perft(const Board& board, int depth, bool split, const GpuConfig& config) {
   PerftResult result;
   if (depth < 0) {
@@ -117,8 +79,9 @@ PerftResult run_perft(const Board& board, int depth, bool split, const GpuConfig
       result.nodes = gpu_perft_sum_bfs({board}, depth, config);
       return result;
     }
-    const auto frontier = build_frontier(board, prefix_depth);
-    result.nodes = gpu_perft_sum_bfs(collect_boards(frontier), launch_depth, config);
+    std::vector<Board> frontier;
+    build_frontier(board, prefix_depth, frontier);
+    result.nodes = gpu_perft_sum_bfs(frontier, launch_depth, config);
     return result;
   }
 

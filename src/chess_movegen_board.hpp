@@ -110,18 +110,4 @@ GPU_PERFT_HD_INLINE Board make_move(const Board& board, Move move) {
   return next;
 }
 
-GPU_PERFT_HD_INLINE bool is_square_attacked(const Board& board, int square, Color by_color) {
-  if (pawn_attacks_parallel(opposite(by_color), bit(square)) & board.pieces[by_color][Pawn]) return true;
-  if (knight_attacks_parallel(bit(square)) & board.pieces[by_color][Knight]) return true;
-  if (king_attacks_parallel(bit(square)) & board.pieces[by_color][King]) return true;
-  if (bishop_attacks_fast(square, board.occupied_all) & (board.pieces[by_color][Bishop] | board.pieces[by_color][Queen])) return true;
-  if (rook_attacks_fast(square, board.occupied_all) & (board.pieces[by_color][Rook] | board.pieces[by_color][Queen])) return true;
-  return false;
-}
-
-GPU_PERFT_HD_INLINE bool is_in_check(const Board& board, Color color) {
-  const Bitboard king_bb = board.pieces[color][King];
-  return king_bb && is_square_attacked(board, first_square(king_bb), opposite(color));
-}
-
 }  // namespace gpu_perft
