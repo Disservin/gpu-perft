@@ -23,6 +23,7 @@ const Bitboard* bishop_slider_lookup_host();
 #if defined(__CUDACC__)
 struct Lines { Bitboard rank, file, diagonal, anti; };
 extern __device__ Lines g_lines[kBoardSquares];
+extern __device__ Bitboard g_knight[kBoardSquares];
 #endif
 
 GPU_PERFT_HD_INLINE bool crosses_file_boundary(int from, int to, int direction) {

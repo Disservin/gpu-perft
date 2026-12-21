@@ -32,6 +32,14 @@ target_compile_options(gpu-perft PRIVATE
 
 include(CTest)
 if(BUILD_TESTING)
+  add_test(NAME gpu_pos3_uncached COMMAND gpu-perft --depth 10 --no-cache
+    --fen "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1")
+  set_tests_properties(gpu_pos3_uncached PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 860322602309[^0-9]")
+  add_test(NAME gpu_leaf_tt COMMAND gpu-perft --startpos --depth 8 --leaf-tt)
+  set_tests_properties(gpu_leaf_tt PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 84998978956[^0-9]")
+  add_test(NAME gpu_leaf_tt_kiwipete COMMAND gpu-perft --depth 6 --leaf-tt
+    --fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+  set_tests_properties(gpu_leaf_tt_kiwipete PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 8031647685[^0-9]")
   add_test(NAME gpu_depth8 COMMAND gpu-perft --startpos --depth 8)
   add_test(NAME gpu_depth8_standard COMMAND gpu-perft --startpos --depth 8 --no-packed)
   set_tests_properties(gpu_depth8 gpu_depth8_standard PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 84998978956[^0-9]")
@@ -55,5 +63,22 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME gpu_depth7_${mode} COMMAND gpu-perft --startpos --depth 7 ${options})
     set_tests_properties(gpu_depth7_${mode} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 3195901860[^0-9]")
+  endforeach()
+endif()
+
+if(BUILD_TESTING)
+  add_test(NAME raw_start_queue_batches COMMAND gpu-perft --startpos --depth 8 --no-cache)
+  set_tests_properties(raw_start_queue_batches PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 84998978956[^0-9]")
+  foreach(counter IN ITEMS packed classic)
+    set(options "")
+    if(counter STREQUAL "classic")
+      set(options --classic-count)
+    endif()
+    add_test(NAME raw_start_${counter} COMMAND gpu-perft --startpos
+      --depth 7 --no-cache ${options})
+    set_tests_properties(raw_start_${counter} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 3195901860[^0-9]")
+    add_test(NAME raw_kiwi_${counter} COMMAND gpu-perft --depth 6 --no-cache ${options}
+      --fen "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+    set_tests_properties(raw_kiwi_${counter} PROPERTIES PASS_REGULAR_EXPRESSION "nodes: 8031647685[^0-9]")
   endforeach()
 endif()

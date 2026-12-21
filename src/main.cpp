@@ -23,8 +23,8 @@ std::string decimal(gpu_perft::NodeCount n) {
 void print_usage() {
   std::cout
       << "Usage:\n"
-      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
-      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
+      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt] [--classic-count] [--materialize] [--timing] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
+      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--leaf-tt] [--classic-count] [--materialize] [--timing] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
 }
 
 std::string format_double(double value) {
@@ -60,10 +60,18 @@ int main(int argc, char** argv) {
       config.cache = false;
     } else if (arg == "--packed") {
       config.packed = true;
+    } else if (arg == "--classic-count") {
+      config.fast_count = false;
+    } else if (arg == "--materialize") {
+      config.materialize = true;
+    } else if (arg == "--timing") {
+      config.timing = true;
     } else if (arg == "--no-packed") {
       config.packed = false;
     } else if (arg == "--large-frontier") {
       config.large_frontier = true;
+    } else if (arg == "--leaf-tt") {
+      config.leaf_tt = true;
     } else if (arg == "--split-depth" && i + 1 < argc) {
       config.split_depth = std::stoi(argv[++i]);
     } else if (arg == "--launch-depth" && i + 1 < argc) {
@@ -84,6 +92,10 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (config.leaf_tt && (!config.cache || !config.packed || split || !config.enabled)) {
+    std::cerr << "--leaf-tt requires packed, cached GPU totals\n";
+    return 1;
+  }
   if (depth < 0) {
     std::cerr << "--depth is required\n";
     print_usage();

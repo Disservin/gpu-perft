@@ -212,7 +212,11 @@ struct GpuConfig {
   bool enabled = true;
   bool cache = true;
   bool packed = true;
+  bool fast_count = true;
+  bool materialize = false;
+  bool timing = false;
   bool large_frontier = false;
+  bool leaf_tt = false;
   int split_depth = 4;
   int launch_depth = 0;
   int cpu_fallback_depth = 4;

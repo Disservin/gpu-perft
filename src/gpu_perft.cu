@@ -1,17 +1,23 @@
 #include "chess.hpp"
+#include "chess_leaf.hpp"
 #include "chess_movegen.hpp"
+#include <chrono>
+#include <iostream>
 
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace gpu_perft {
 
 __device__ Lines g_lines[kBoardSquares];
+__device__ Bitboard g_knight[kBoardSquares];
 
 namespace {
 
@@ -23,7 +29,9 @@ void check_cuda(cudaError_t error, const char *what) {
 }
 void initialize_device_slider_tables() {
   Lines lines[64]{};
+  Bitboard knights[64]{};
   for (int i = 0; i < 64; ++i) {
+    knights[i] = knight_attacks_parallel(bit(i));
     for (int j = 0; j < 64; ++j) {
       if (i == j)
         continue;
@@ -38,6 +46,8 @@ void initialize_device_slider_tables() {
         lines[i].anti |= bit(j);
     }
   }
+  check_cuda(cudaMemcpyToSymbol(g_knight, knights, sizeof(knights)),
+             "upload knight masks");
   check_cuda(cudaMemcpyToSymbol(g_lines, lines, sizeof(lines)),
              "upload attack masks");
 }
@@ -229,9 +239,10 @@ __global__ void expand_standard(const Position *input, unsigned n,
 }
 
 // Every lane participates, including padding lanes in the last warp.
+template <class Output>
 __global__ void __launch_bounds__(256, 2)
-    expand(const Position *input, unsigned n, Position *output,
-           unsigned capacity, unsigned *size) {
+    expand(const Position *input, unsigned n, Output *output, unsigned capacity,
+           unsigned *size) {
   unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
   unsigned lane = threadIdx.x % 32;
   extern __shared__ unsigned pool[];
@@ -262,11 +273,69 @@ __global__ void __launch_bounds__(256, 2)
       const Board board = p.unpack<true>();
       detail::generate_legal_moves<White>(board, moves);
     }
-    output[base + prefix - count + j] = p.child(moves.get(j));
+    unsigned dst = base + prefix - count + j;
+    if constexpr (std::is_same_v<Output, unsigned>)
+      output[dst] = (i << 16) | moves.get(j).value;
+    else
+      output[dst] = p.child(moves.get(j));
   }
 }
 
 using Total = unsigned long long;
+__device__ __forceinline__ unsigned position_slot(Position p, unsigned mask) {
+  Bitboard h = (p.a * 0x9e3779b97f4a7c15ULL) ^ (p.b * 0xbf58476d1ce4e5b9ULL) ^
+               (p.c * 0x94d049bb133111ebULL) ^ p.white ^ p.state;
+  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  return unsigned(h ^ (h >> 32)) & mask;
+}
+
+// Dense immutable representatives remain live until the host drains this
+// table. Low word is the index, high word the accumulated path count.
+// A busy slot is skipped to avoid waiting on another lane of the same warp.
+__global__ void collect_leaves(const Position *input, unsigned n,
+                               Position *dense, Total *slots, unsigned mask,
+                               unsigned *used) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  Position p = input[i];
+  constexpr Total busy = 0xffffffffULL;
+  Total weight = Total(p.root) << 32;
+  unsigned index = position_slot(p, mask);
+  for (;; index = (index + 1) & mask) {
+    cuda::atomic_ref<Total, cuda::thread_scope_device> slot(slots[index]);
+    Total old = slot.load(cuda::memory_order_acquire);
+    if (!old &&
+        slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
+      unsigned dst = atomicAdd(used, 1u);
+      dense[dst] = p;
+      slot.store(weight | dst, cuda::memory_order_release);
+      return;
+    }
+    if (old == busy)
+      continue;
+    Position q = dense[unsigned(old)];
+    if (q.a != p.a || q.b != p.b || q.c != p.c || q.white != p.white ||
+        q.state != p.state)
+      continue;
+    while (old <= ~Total(0) - weight) {
+      if (slot.compare_exchange_weak(old, old + weight,
+                                     cuda::memory_order_relaxed))
+        return;
+    }
+  }
+}
+
+__global__ void assign_weights(Position *dense, const Total *slots,
+                               unsigned count) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) {
+    Total slot = slots[i];
+    if (slot)
+      dense[unsigned(slot)].root = unsigned(slot >> 32);
+  }
+}
+
 // Total searches reuse the root field as a path multiplicity. Each bucket
 // holds a representative index and weight in one indivisible update.
 // Never merge on a hash alone. If a weight fills up, use another bucket.
@@ -276,10 +345,7 @@ __global__ void group_positions(const Position *input, unsigned n, Total *table,
   if (i >= n)
     return;
   Position p = input[i];
-  Bitboard h = (p.a * 0x9e3779b97f4a7c15ULL) ^ (p.b * 0xbf58476d1ce4e5b9ULL) ^
-               (p.c * 0x94d049bb133111ebULL) ^ p.white ^ p.state;
-  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  unsigned slot = unsigned(h ^ (h >> 32)) & mask;
+  unsigned slot = position_slot(p, mask);
   Total weight = Total(p.root) << 32;
   for (;; slot = (slot + 1) & mask) {
     Total old = atomicCAS(table + slot, 0ULL, weight | i);
@@ -310,12 +376,63 @@ __global__ void compact_positions(const Position *input, Position *output,
   output[atomicAdd(size, 1u)] = p;
 }
 
-template <bool Two, bool Split, bool Packed>
+template <bool Fast>
+__device__ __forceinline__ unsigned count_two_plies(const Position &p) {
+  unsigned local = 0;
+  extern __shared__ unsigned pool[];
+  Window moves{pool + threadIdx.x, 0};
+  unsigned count;
+  do {
+    const Board board = p.unpack<true>();
+    count = detail::generate_legal_moves<White>(board, moves);
+    const unsigned end = min(count, moves.first + 64);
+    for (unsigned j = moves.first; j < end; ++j) {
+      const Board reply = p.child(moves.get(j)).unpack<true>();
+      local +=
+          Fast ? count_replies(reply) : detail::count_legal_moves<White>(reply);
+    }
+    moves.first += 64;
+  } while (moves.first < count);
+  return local;
+}
+
+__device__ __forceinline__ void add_total(Total *totals, unsigned root,
+                                          Total sum, unsigned *overflow) {
+  if (sum && atomicAdd(totals + 2ull * root, sum) > ~Total(0) - sum &&
+      atomicAdd(totals + 2ull * root + 1, 1ULL) == ~Total(0))
+    atomicExch(overflow, 1u);
+}
+
+constexpr unsigned max_move_parents = 1u << 16;
+
+// Each item identifies one move in a batch of at most 2^16 parents.
+// No path weights are needed for uncached, unsplit traversal.
+__global__ void __launch_bounds__(256, 2)
+    finish_moves(const Position *parents, const unsigned *moves,
+                 const unsigned *length, Total *totals, unsigned *overflow) {
+  const unsigned n = *length;
+  Total value = 0;
+  for (unsigned i = blockDim.x * blockIdx.x + threadIdx.x; i < n;
+       i += blockDim.x * gridDim.x) {
+    unsigned item = moves[i];
+    Position p = parents[item >> 16].child(Move(item & 65535));
+    value += count_two_plies<true>(p);
+  }
+// Even the whole batch is bounded by 2^16 * 256^3.
+#pragma unroll
+  for (int d = 16; d; d /= 2)
+    value += __shfl_down_sync(0xffffffff, value, d);
+  if (threadIdx.x % 32 == 0)
+    add_total(totals, 0, value, overflow);
+}
+
+template <bool Two, bool Split, bool Packed, bool Fast = false>
 __global__ void __launch_bounds__(256, 2)
     finish(const Position *input, unsigned n, Total *totals,
            unsigned *overflow) {
   unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
-  Total sum = 0;
+  // At most kMaxMoves squared before applying the path weight.
+  unsigned local = 0;
   unsigned root = 0;
   if (i < n) {
     auto p = input[i];
@@ -326,28 +443,17 @@ __global__ void __launch_bounds__(256, 2)
         Move moves[kMaxMoves];
         int count = generate_legal_moves(board, moves);
         for (int j = 0; j < count; ++j)
-          sum += count_legal_moves(make_move(board, moves[j]));
+          local += count_legal_moves(make_move(board, moves[j]));
       } else
-        sum = count_legal_moves(board);
+        local = count_legal_moves(board);
     } else if constexpr (Two) {
-      extern __shared__ unsigned pool[];
-      Window moves{pool + threadIdx.x, 0};
-      unsigned count;
-      do {
-        const Board board = p.unpack<true>();
-        count = detail::generate_legal_moves<White>(board, moves);
-        const unsigned end = min(count, moves.first + 64);
-        for (unsigned j = moves.first; j < end; ++j) {
-          const Board reply = p.child(moves.get(j)).unpack<true>();
-          sum += detail::count_legal_moves<White>(reply);
-        }
-        moves.first += 64;
-      } while (moves.first < count);
+      local = count_two_plies<Fast>(p);
     } else {
       const Board board = p.unpack<true>();
-      sum = detail::count_legal_moves<White>(board);
+      local = detail::count_legal_moves<White>(board);
     }
   }
+  Total sum = local;
   if constexpr (!Split) {
     sum *= root;
     root = 0;
@@ -363,18 +469,35 @@ __global__ void __launch_bounds__(256, 2)
   }
   // A warp contributes at most 32 * 256^2 * (2^32-1). Only
   // a carry out of the low limb requires a second atomic operation.
-  if (sum && atomicAdd(totals + 2ull * root, sum) > ~Total(0) - sum &&
-      atomicAdd(totals + 2ull * root + 1, 1ULL) == ~Total(0))
-    atomicExch(overflow, 1u);
+  add_total(totals, root, sum, overflow);
 }
 
 template <class T> struct Buffer {
   T *data = nullptr;
   explicit Buffer(size_t n) {
-    check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
+    if (n)
+      check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
   }
   Buffer(const Buffer &) = delete;
-  ~Buffer() { cudaFree(data); }
+  ~Buffer() {
+    if (data)
+      cudaFree(data);
+  }
+};
+
+struct LeafTable {
+  Position *dense;
+  Total *slots;
+  unsigned *used;
+  unsigned limit;
+  unsigned count = 0;
+
+  void clear() {
+    check_cuda(cudaMemset(slots, 0, 2ull * limit * sizeof(Total)),
+               "clear leaf slots");
+    check_cuda(cudaMemset(used, 0, sizeof(unsigned)), "clear leaf count");
+    count = 0;
+  }
 };
 
 struct Search {
@@ -387,33 +510,79 @@ struct Search {
   Position *scratch;
   Total *table;
   bool packed;
+  LeafTable *leaves;
+  bool fast;
+  unsigned *move_queue;
+
+  template <bool Two, bool Split>
+  void launch(const Position *input, unsigned n) {
+    unsigned blocks = (n + threads - 1) / threads;
+    if (!packed) {
+      finish<Two, Split, false>
+          <<<blocks, threads>>>(input, n, totals, size + 1);
+    } else if (fast && Two) {
+      finish<Two, Split, true, true>
+          <<<blocks, threads, threads * 128>>>(input, n, totals, size + 1);
+    } else {
+      finish<Two, Split, true><<<blocks, threads, Two ? threads * 128 : 0>>>(
+          input, n, totals, size + 1);
+    }
+    check_cuda(cudaGetLastError(), "count leaves");
+  }
+
+  void drain() {
+    if (!leaves || !leaves->count)
+      return;
+    unsigned slots = 2 * leaves->limit;
+    assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense, leaves->slots,
+                                                 slots);
+    check_cuda(cudaGetLastError(), "assign leaf weights");
+    launch<true, false>(leaves->dense, leaves->count);
+  }
 
   void visit(const Position *input, unsigned n, int depth) {
     if (!n)
       return;
     unsigned blocks = (n + threads - 1) / threads;
-    if (depth == 1 || (depth == 2 && n >= 65536)) {
-#define LAUNCH(two, divide)                                                    \
-  if (packed)                                                                  \
-    finish<two, divide, true><<<blocks, threads, two ? threads * 128 : 0>>>(   \
-        input, n, totals, size + 1);                                           \
-  else                                                                         \
-    finish<two, divide, false><<<blocks, threads>>>(input, n, totals, size + 1)
-      if (depth == 1) {
-        if (split) {
-          LAUNCH(false, true);
-        } else {
-          LAUNCH(false, false);
-        }
-      } else {
-        if (split) {
-          LAUNCH(true, true);
-        } else {
-          LAUNCH(true, false);
-        }
+    if (depth == 1) {
+      if (split)
+        launch<false, true>(input, n);
+      else
+        launch<false, false>(input, n);
+      return;
+    }
+    if (depth == 2 && n >= 65536) {
+      if (split)
+        launch<true, true>(input, n);
+      else
+        launch<true, false>(input, n);
+      return;
+    }
+    if (depth == 3 && move_queue) {
+      // The queue fits every legal child, even at maximum fanout. The
+      // default stream orders the producer and consumer without a host read.
+      for (unsigned j = 0; j < n; j += max_move_parents) {
+        const unsigned parents = std::min(max_move_parents, n - j);
+        check_cuda(cudaMemset(size, 0, sizeof(unsigned)), "clear move count");
+        expand<<<(parents + threads - 1) / threads, threads, threads * 128>>>(
+            input + j, parents, move_queue, parents * kMaxMoves, size);
+        check_cuda(cudaGetLastError(), "queue moves");
+        // Estimate 32 children per parent only for scheduling. The grid
+        // stride loop consumes the exact length written by expand.
+        unsigned workers =
+            std::min(8192u, (parents * 32 + threads - 1) / threads);
+        finish_moves<<<workers, threads, threads * 128>>>(
+            input + j, move_queue, size, totals, size + 1);
+        check_cuda(cudaGetLastError(), "count queued moves");
       }
-#undef LAUNCH
-      check_cuda(cudaGetLastError(), "count leaves");
+      return;
+    }
+    // Avoid first expanding an entire oversized batch when no per-batch
+    // merging is needed. The existing retry handles unusually high fanout.
+    if ((!scratch || (leaves && depth == 3)) && n > capacity / 8) {
+      unsigned chunk = std::max(1u, capacity / 32);
+      for (unsigned start = 0; start < n; start += chunk)
+        visit(input + start, std::min(chunk, n - start), depth);
       return;
     }
     if (n > (1u << 23)) {
@@ -441,6 +610,21 @@ struct Search {
           1u, unsigned(size_t(n) * capacity * 9 / (size_t(children) * 10)));
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
+      return;
+    }
+    if (leaves && depth == 3 && children) {
+      // Even if all children are distinct, the load factor stays <= 1/2.
+      if (children > leaves->limit - leaves->count) {
+        drain();
+        leaves->clear();
+      }
+      collect_leaves<<<(children + 255) / 256, 256>>>(
+          merge ? scratch : arena, children, leaves->dense, leaves->slots,
+          2 * leaves->limit - 1, leaves->used);
+      check_cuda(cudaGetLastError(), "collect shared leaves");
+      check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
+                            cudaMemcpyDeviceToHost),
+                 "read shared leaf count");
       return;
     }
     if (merge && children) {
@@ -483,7 +667,7 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                "set stack size");
   unsigned threads = std::clamp(config.threads_per_block, 32, 256) / 32 * 32;
   Buffer<Total> totals(2 * roots);
-  Buffer<unsigned> counters(2);
+  Buffer<unsigned> counters(3);
   check_cuda(cudaMemset(totals.data, 0, 2 * roots * sizeof(Total)),
              "clear totals");
   check_cuda(cudaMemset(counters.data, 0, 2 * sizeof(unsigned)),
@@ -500,9 +684,35 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   if (capacity < kMaxMoves)
     throw std::runtime_error("insufficient GPU memory for perft");
   size_t batch = std::min<size_t>(capacity, boards.size());
-  Buffer<Position> storage(batch + size_t(depth - 1) * capacity);
+  // A move queue replaces the final two board buffers. Use the regular
+  // bounded traversal on devices where those buffers would be smaller.
+  constexpr size_t queue_size = size_t(max_move_parents) * kMaxMoves;
+  const bool queue =
+      depth >= 3 && !config.cache && !split && config.packed &&
+      config.fast_count && !config.materialize &&
+      queue_size * sizeof(unsigned) <= 2ull * capacity * sizeof(Position);
+  Buffer<unsigned> moves(queue ? queue_size : 0);
+  Buffer<Position> storage(batch + size_t(depth - (queue ? 3 : 1)) * capacity);
   Buffer<Position> scratch(cache ? capacity : 1);
   Buffer<Total> table(cache ? capacity * 2 : 1);
+  unsigned limit = 0;
+  if (config.leaf_tt && cache && config.packed) {
+    size_t available;
+    check_cuda(cudaMemGetInfo(&available, &total), "query leaf memory");
+    // Reserve room for CUDA runtime allocations and other applications.
+    size_t budget =
+        (available / 4 * 3) / (sizeof(Position) + 2 * sizeof(Total));
+    limit = std::max(capacity, 1u << (depth <= 7 ? 22 : depth == 8 ? 24 : 27));
+    while (limit > budget)
+      limit >>= 1;
+    if (limit < capacity)
+      throw std::runtime_error("insufficient memory for --leaf-tt");
+  }
+  Buffer<Position> dense(limit);
+  Buffer<Total> slots(2 * limit);
+  LeafTable leaves{dense.data, slots.data, counters.data + 2, limit};
+  if (limit)
+    leaves.clear();
   Search traversal{storage.data + batch,
                    capacity,
                    threads,
@@ -511,7 +721,11 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                    split,
                    cache ? scratch.data : nullptr,
                    table.data,
-                   config.packed};
+                   config.packed,
+                   limit ? &leaves : nullptr,
+                   config.fast_count,
+                   moves.data};
+  auto begin = std::chrono::steady_clock::now();
   std::vector<Position> host(batch);
   for (size_t start = 0; start < boards.size(); start += batch) {
     unsigned n = std::min(batch, boards.size() - start);
@@ -525,12 +739,19 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                "upload roots");
     traversal.visit(storage.data, n, depth);
   }
+  traversal.drain();
   std::vector<NodeCount> result(roots);
   static_assert(sizeof(NodeCount) == 2 * sizeof(Total) &&
                 __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
   check_cuda(cudaMemcpy(result.data(), totals.data, 2 * roots * sizeof(Total),
                         cudaMemcpyDeviceToHost),
              "download totals");
+  if (config.timing) {
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    std::cerr << "traversal: "
+              << std::chrono::duration<double, std::milli>(elapsed).count()
+              << " ms\n";
+  }
   unsigned overflow;
   check_cuda(cudaMemcpy(&overflow, counters.data + 1, sizeof(unsigned),
                         cudaMemcpyDeviceToHost),
