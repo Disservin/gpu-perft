@@ -9,11 +9,22 @@
 
 namespace {
 
+std::string decimal(gpu_perft::NodeCount n) {
+  char digits[40];
+  auto end = digits + sizeof(digits);
+  auto it = end;
+  do {
+    *--it = char('0' + n % 10);
+    n /= 10;
+  } while (n);
+  return {it, end};
+}
+
 void print_usage() {
   std::cout
       << "Usage:\n"
-      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
-      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
+      << "  gpu-perft --startpos --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n"
+      << "  gpu-perft --fen \"<fen>\" --depth <n> [--split] [--cpu] [--no-cache] [--packed|--no-packed] [--large-frontier] [--split-depth <n>] [--launch-depth <n>] [--threads <n>] [--stack-size <bytes>]\n";
 }
 
 std::string format_double(double value) {
@@ -45,6 +56,14 @@ int main(int argc, char** argv) {
       split = true;
     } else if (arg == "--cpu") {
       config.enabled = false;
+    } else if (arg == "--no-cache") {
+      config.cache = false;
+    } else if (arg == "--packed") {
+      config.packed = true;
+    } else if (arg == "--no-packed") {
+      config.packed = false;
+    } else if (arg == "--large-frontier") {
+      config.large_frontier = true;
     } else if (arg == "--split-depth" && i + 1 < argc) {
       config.split_depth = std::stoi(argv[++i]);
     } else if (arg == "--launch-depth" && i + 1 < argc) {
@@ -104,7 +123,7 @@ int main(int argc, char** argv) {
 
     if (split) {
       for (const auto& entry : result.split) {
-        std::cout << move_to_uci(entry.move) << ": " << entry.nodes << "\n";
+        std::cout << move_to_uci(entry.move) << ": " << decimal(entry.nodes) << "\n";
       }
     }
 
@@ -119,7 +138,7 @@ int main(int argc, char** argv) {
       std::cout << "\n";
     }
 
-    std::cout << "nodes: " << result.nodes << "\n";
+    std::cout << "nodes: " << decimal(result.nodes) << "\n";
     std::cout << "time: " << format_double(elapsed) << " s\n";
     std::cout << "nps: " << format_double(nps) << "\n";
   } catch (const std::exception& ex) {

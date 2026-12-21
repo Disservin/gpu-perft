@@ -21,10 +21,8 @@ const Bitboard* rook_slider_lookup_host();
 const Bitboard* bishop_slider_lookup_host();
 
 #if defined(__CUDACC__)
-extern __constant__ SliderEntry g_rook_slider_entries[kBoardSquares];
-extern __constant__ SliderEntry g_bishop_slider_entries[kBoardSquares];
-extern __device__ Bitboard g_rook_slider_lookup[kRookSliderLookupTableSize];
-extern __device__ Bitboard g_bishop_slider_lookup[kBishopSliderLookupTableSize];
+struct Lines { Bitboard rank, file, diagonal, anti; };
+extern __device__ Lines g_lines[kBoardSquares];
 #endif
 
 GPU_PERFT_HD_INLINE bool crosses_file_boundary(int from, int to, int direction) {
@@ -80,14 +78,20 @@ Bitboard rook_attacks_lookup(int square, Bitboard occupied);
 Bitboard bishop_attacks_lookup(int square, Bitboard occupied);
 
 #if defined(__CUDACC__)
+// Hyperbola Quintessence. Remove the origin so queries also work on empty squares.
+__device__ __forceinline__ Bitboard line_attacks(Bitboard mask, Bitboard occupied, Bitboard origin) {
+  const Bitboard blockers = occupied & mask;
+  return ((blockers - origin) ^ __brevll(__brevll(blockers) - __brevll(origin))) & mask;
+}
+
 __device__ __forceinline__ Bitboard rook_attacks_device(int square, Bitboard occupied) {
-  const SliderEntry entry = g_rook_slider_entries[square];
-  return g_rook_slider_lookup[entry.offset + compress_occupancy(occupied, entry.mask)];
+  const auto& lines = g_lines[square];
+  return line_attacks(lines.rank, occupied, bit(square)) | line_attacks(lines.file, occupied, bit(square));
 }
 
 __device__ __forceinline__ Bitboard bishop_attacks_device(int square, Bitboard occupied) {
-  const SliderEntry entry = g_bishop_slider_entries[square];
-  return g_bishop_slider_lookup[entry.offset + compress_occupancy(occupied, entry.mask)];
+  const auto& lines = g_lines[square];
+  return line_attacks(lines.diagonal, occupied, bit(square)) | line_attacks(lines.anti, occupied, bit(square));
 }
 #endif
 

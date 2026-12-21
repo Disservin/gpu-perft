@@ -117,8 +117,9 @@ GPU_PERFT_HD_INLINE Bitboard find_attacked_squares(
   return attacked;
 }
 
+template<class Output>
 GPU_PERFT_HD_INLINE void push_move(
-    Move* out_moves,
+    Output out_moves,
     int& count,
     int from,
     int to,
@@ -127,10 +128,11 @@ GPU_PERFT_HD_INLINE void push_move(
   out_moves[count++] = Move::encode(from, to, flags, static_cast<Piece>(promotion));
 }
 
+template<class Output>
 GPU_PERFT_HD_INLINE void append_attacks_as_moves(
     Bitboard attacks,
     int from,
-    Move* out_moves,
+    Output out_moves,
     int& count,
     const Board& board,
     Color color,
@@ -385,9 +387,9 @@ GPU_PERFT_HD_INLINE int count_legal_moves(const Board& board) {
   return n_moves;
 }
 
-template <Color color>
+template <Color color, class Output>
 GPU_PERFT_HD_INLINE void generate_moves_out_of_check(
-    const CheckContext& ctx, Move* out_moves, int& count) {
+    const CheckContext& ctx, Output out_moves, int& count) {
   const auto& board = ctx.movegen.board_ref();
   const Color enemy = opposite(color);
   const Bitboard all_pieces = ctx.movegen.all_pieces;
@@ -540,8 +542,8 @@ GPU_PERFT_HD_INLINE void generate_moves_out_of_check(
   }
 }
 
-template <Color color>
-GPU_PERFT_HD_INLINE int generate_legal_moves(const Board& board, Move* out_moves) {
+template <Color color, class Output>
+GPU_PERFT_HD_INLINE int generate_legal_moves(const Board& board, Output out_moves) {
   const MoveGenerationContext ctx = make_move_generation_context(board);
   int count = 0;
 

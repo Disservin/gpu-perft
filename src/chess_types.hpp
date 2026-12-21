@@ -10,7 +10,7 @@
 namespace gpu_perft {
 
 using Bitboard = std::uint64_t;
-using NodeCount = std::uint64_t;
+using NodeCount = unsigned __int128;
 using Square = int;
 
 enum SquareIndex : int {
@@ -60,9 +60,9 @@ enum MoveKind : std::uint8_t {
 };
 
 struct Move {
-  std::uint16_t value = 0;
+  std::uint16_t value;
 
-  GPU_PERFT_HD_INLINE constexpr Move() : value(0) {}
+  constexpr Move() = default;
   GPU_PERFT_HD_INLINE constexpr explicit Move(std::uint16_t raw) : value(raw) {}
 
   GPU_PERFT_HD_INLINE static constexpr Move encode(
@@ -210,11 +210,14 @@ struct PerftResult {
 
 struct GpuConfig {
   bool enabled = true;
+  bool cache = true;
+  bool packed = true;
+  bool large_frontier = false;
   int split_depth = 4;
   int launch_depth = 0;
   int cpu_fallback_depth = 4;
-  int threads_per_block = 256;
-  int stack_size_bytes = 32768;
+  int threads_per_block = 128;
+  int stack_size_bytes = 0;
 };
 
 struct FrontierEntry {

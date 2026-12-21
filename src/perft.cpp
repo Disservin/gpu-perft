@@ -2,7 +2,7 @@
 #include "chess_movegen.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <stdexcept>
 
 namespace gpu_perft {
 
@@ -39,60 +39,6 @@ std::vector<Board> collect_boards(const std::vector<FrontierEntry>& frontier) {
     boards.push_back(entry.board);
   }
   return boards;
-}
-
-int estimate_launch_depth(const Board& board, int depth, const GpuConfig& config) {
-  if (config.launch_depth > 0) {
-    return std::min(config.launch_depth, depth);
-  }
-
-  // The current BFS path benefits from starting on the GPU immediately at
-  // shallow depths; CPU prefix building costs more than it saves there.
-  if (depth <= 6) {
-    return depth;
-  }
-
-  const auto device = query_device_info();
-  if (!device.available || depth <= 2) {
-    return depth;
-  }
-
-  const double perft1 = static_cast<double>(count_legal_moves(board));
-  if (perft1 <= 1.0) {
-    return depth;
-  }
-
-  Move moves[kMaxMoves];
-  const int move_count = generate_legal_moves(board, moves);
-  double perft2 = 0.0;
-  double perft3 = 0.0;
-  for (int i = 0; i < move_count; ++i) {
-    const Board child = make_move(board, moves[i]);
-    const double child_moves = static_cast<double>(count_legal_moves(child));
-    perft2 += child_moves;
-    if (depth >= 3) {
-      Move grandchild_moves[kMaxMoves];
-      const int grandchild_count = generate_legal_moves(child, grandchild_moves);
-      for (int j = 0; j < grandchild_count; ++j) {
-        perft3 += static_cast<double>(count_legal_moves(make_move(child, grandchild_moves[j])));
-      }
-    }
-  }
-
-  double branching = perft1;
-  if (perft2 > 0.0 && perft3 > 0.0) {
-    const double b1 = perft2 / perft1;
-    const double b2 = perft3 / perft2;
-    branching = std::max(2.0, 0.5 * (b1 + b2));
-  } else if (perft2 > 0.0) {
-    branching = std::max(2.0, perft2 / perft1);
-  }
-
-  constexpr double bytes_per_board = sizeof(std::uint64_t) * (kColors * kPieceTypes + kColors + 1) + 8.0;
-  const double usable_bytes = static_cast<double>(device.global_mem_bytes) * 0.12;
-  const double board_budget = std::max(1.0, usable_bytes / bytes_per_board);
-  const int estimated = std::max(2, static_cast<int>(std::floor(std::log(board_budget) / std::log(branching))));
-  return std::max(4, std::min(depth, estimated));
 }
 
 }  // namespace
@@ -162,11 +108,15 @@ PerftResult run_perft(const Board& board, int depth, bool split, const GpuConfig
       return result;
     }
 
-    const int launch_depth = estimate_launch_depth(board, depth, config);
+    const int launch_depth = config.launch_depth > 0 ? std::min(depth, config.launch_depth) : depth;
     const int prefix_depth = std::max(0, depth - launch_depth);
     result.gpu_launch_depth = launch_depth;
     result.gpu_prefix_depth = prefix_depth;
     result.gpu_launch_depth_auto = config.launch_depth <= 0;
+    if (!prefix_depth) {
+      result.nodes = gpu_perft_sum_bfs({board}, depth, config);
+      return result;
+    }
     const auto frontier = build_frontier(board, prefix_depth);
     result.nodes = gpu_perft_sum_bfs(collect_boards(frontier), launch_depth, config);
     return result;
@@ -204,6 +154,7 @@ PerftResult run_perft(const Board& board, int depth, bool split, const GpuConfig
   const auto counts = gpu_perft_batch(child_boards, depth - 1, config);
   for (int i = 0; i < move_count; ++i) {
     result.split[i].nodes = counts[i];
+    if (counts[i] > ~NodeCount(0) - result.nodes) throw std::overflow_error("perft exceeds 128 bits");
     result.nodes += counts[i];
   }
   return result;

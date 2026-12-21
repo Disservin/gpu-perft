@@ -7,3 +7,8 @@
 - [ ] Profile whether `make_move()` occupancy recomputation is still a top cost.
 - [ ] Revisit split-depth defaults so frontier batches are large enough to hide launch overhead.
 - [ ] If move generation remains hot, benchmark alternate slider backends without touching TT work.
+
+## Migration Tracker
+
+- Active performance migration plan: `docs/perf_impl.md`
+- Current status: architecture comparison done, implementation work not started.

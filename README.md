@@ -27,12 +27,6 @@ Start position:
 ./build/gpu-perft --startpos --depth 6
 ```
 
-If your GPU build hits recursion-stack issues, raise the device stack size:
-
-```bash
-./build/gpu-perft --startpos --depth 6 --stack-size 65536
-```
-
 Custom FEN:
 
 ```bash
@@ -51,16 +45,50 @@ CPU-only validation:
 ./build/gpu-perft --startpos --depth 5 --cpu
 ```
 
-Tune the CPU-to-GPU handoff depth:
+Run the GPU regression tests for totals and split mode with
 
 ```bash
-./build/gpu-perft --startpos --depth 7 --split-depth 3 --threads 256
+ctest --test-dir build --output-on-failure
 ```
 
-The default GPU split depth is `4`, which keeps the recursive device tail shallower.
+## Traversal
 
-## Notes
+The default GPU search starts at the root and uses 40-byte positions.
+Each warp reserves space for its children in one operation. When a level
+exceeds its allocation, the host retries smaller groups of parents.
+At two plies remaining, frontiers of at least 65,536 positions use fused
+move generation and reply counting. Split searches carry the root move
+index through the same traversal.
 
-- The initial version optimizes for correctness and a clean GPU pipeline rather than maximum absolute speed.
-- The implementation guide is in `docs/IMPLEMENTATION_GUIDE.md`.
-- The old `/home/max/Github/perft_gpu` project was used only as reference material, not copied directly.
+The CPU handles up to four remaining plies by default. Use
+`--cpu-fallback-depth 0` to exercise CUDA on shallow searches.
+For totals, `--launch-depth N` explicitly builds a CPU prefix leaving N
+plies for CUDA. The prefix must fit in host memory. CUDA block sizes
+default to 128 and are rounded down to whole warps within 32–256.
+Counts use unsigned 128-bit integers on little-endian hosts with __int128 support.
+
+Total searches enable per-level transposition merging by default. Within
+each expansion batch, positions with identical piece placement, turn,
+castling rights and relevant en passant state share one weighted subtree.
+Split searches keep separate paths. Compare the two total modes with
+
+```bash
+./build/gpu-perft --startpos --depth 7 --no-cache
+./build/gpu-perft --startpos --depth 7
+```
+
+Both should report 3195901860 nodes. Cached NPS counts all paths, including
+those represented by a shared subtree.
+
+The default uses packed move generation with a frontier limit of
+4,194,304 positions.
+
+- `--packed` mirrors ranks after each move and stages groups of 64 moves
+  per thread in shared memory.
+- `--no-packed` selects the original move generator.
+- `--large-frontier` raises the cached frontier limit to 33,554,432 positions
+  subject to a budget of 60% of free device memory.
+
+Run `python3 scripts/bench_depth8.py` to compare all four combinations.
+The script checks every count and reports median CLI throughput over
+four timed runs per combination after one warmup each.

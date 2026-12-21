@@ -1,11 +1,9 @@
 #include "chess.hpp"
 #include "chess_movegen.hpp"
 
-#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,390 +11,38 @@
 
 namespace gpu_perft {
 
-__constant__ SliderEntry g_rook_slider_entries[kBoardSquares];
-__constant__ SliderEntry g_bishop_slider_entries[kBoardSquares];
-__device__ Bitboard g_rook_slider_lookup[kRookSliderLookupTableSize];
-__device__ Bitboard g_bishop_slider_lookup[kBishopSliderLookupTableSize];
+__device__ Lines g_lines[kBoardSquares];
 
 namespace {
 
-struct GpuBoardPayload {
-  Bitboard pieces[kColors][kPieceTypes];
-  Bitboard occupied[kColors];
-  Bitboard occupied_all;
-};
-
-struct GpuBoardState {
-  std::uint8_t castling_rights;
-  std::int8_t ep_square;
-};
-
-static_assert(sizeof(GpuBoardPayload) == sizeof(Bitboard) * (kColors * kPieceTypes + kColors + 1));
-
-GPU_PERFT_HD_INLINE Board unpack_gpu_board(
-    const GpuBoardPayload& payload,
-    const GpuBoardState& state,
-    Color side_to_move) {
-  Board board{};
-  for (int color = 0; color < kColors; ++color) {
-    for (int piece = 0; piece < kPieceTypes; ++piece) {
-      board.pieces[color][piece] = payload.pieces[color][piece];
-    }
-    board.occupied[color] = payload.occupied[color];
-  }
-  board.occupied_all = payload.occupied_all;
-  board.side_to_move = static_cast<std::uint8_t>(side_to_move);
-  board.castling_rights = state.castling_rights;
-  board.ep_square = state.ep_square;
-  return board;
-}
-
-GPU_PERFT_HD_INLINE GpuBoardPayload pack_gpu_payload(const Board& board) {
-  GpuBoardPayload payload{};
-  for (int color = 0; color < kColors; ++color) {
-    for (int piece = 0; piece < kPieceTypes; ++piece) {
-      payload.pieces[color][piece] = board.pieces[color][piece];
-    }
-    payload.occupied[color] = board.occupied[color];
-  }
-  payload.occupied_all = board.occupied_all;
-  return payload;
-}
-
-GPU_PERFT_HD_INLINE GpuBoardState pack_gpu_state(const Board& board) {
-  return GpuBoardState{board.castling_rights, board.ep_square};
-}
-
-__device__ NodeCount perft_device(const Board& board, int depth) {
-  if (depth == 0) {
-    return 1;
-  }
-
-  if (depth == 1) {
-    return static_cast<NodeCount>(count_legal_moves(board));
-  }
-
-  Move moves[kMaxMoves];
-  const int move_count = generate_legal_moves(board, moves);
-  if (depth == 2) {
-    NodeCount total = 0;
-    for (int i = 0; i < move_count; ++i) {
-      total += static_cast<NodeCount>(count_legal_moves(make_move(board, moves[i])));
-    }
-    return total;
-  }
-
-  NodeCount total = 0;
-  for (int i = 0; i < move_count; ++i) {
-    total += perft_device(make_move(board, moves[i]), depth - 1);
-  }
-  return total;
-}
-
-__global__ void perft_kernel(const Board* boards, NodeCount* counts, int depth, int board_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-  counts[index] = perft_device(boards[index], depth);
-}
-
-__global__ void pack_boards_kernel(
-    const Board* boards,
-    GpuBoardPayload* payloads,
-    GpuBoardState* states,
-    int board_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-
-  payloads[index] = pack_gpu_payload(boards[index]);
-  states[index] = pack_gpu_state(boards[index]);
-}
-
-__global__ void count_legal_moves_kernel(
-    const GpuBoardPayload* payloads,
-    const GpuBoardState* states,
-    int* move_counts,
-    Color side_to_move,
-    int board_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-
-  const Board board = unpack_gpu_board(payloads[index], states[index], side_to_move);
-  move_counts[index] = count_legal_moves(board);
-}
-
-__global__ void interval_expand_parents_kernel(
-    const int* move_ends,
-    int* child_parents,
-    int board_count,
-    int child_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-
-  const int move_start = index == 0 ? 0 : move_ends[index - 1];
-  const int move_end = move_ends[index];
-  for (int i = move_start; i < move_end && i < child_count; ++i) {
-    child_parents[i] = index;
-  }
-}
-
-__global__ void generate_staged_moves_kernel(
-    const GpuBoardPayload* payloads,
-    const GpuBoardState* states,
-    const int* move_ends,
-    Move* staged_moves,
-    Color side_to_move,
-    int board_count) {
-  extern __shared__ Move shared_moves[];
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  const bool active = index < board_count;
-
-  const int block_first = blockIdx.x * blockDim.x;
-  const int block_last = min(block_first + blockDim.x, board_count) - 1;
-  const int block_move_start = block_first == 0 ? 0 : move_ends[block_first - 1];
-  const int block_move_end = move_ends[block_last];
-  const int block_move_count = block_move_end - block_move_start;
-
-  int move_start = 0;
-  int move_count = 0;
-  Board board{};
-  if (active) {
-    board = unpack_gpu_board(payloads[index], states[index], side_to_move);
-    const int move_end = move_ends[index];
-    move_start = index == 0 ? 0 : move_ends[index - 1];
-    move_count = move_end - move_start;
-  }
-
-  const int local_offset = move_start - block_move_start;
-  if (block_move_count <= static_cast<int>(blockDim.x * 32)) {
-    if (active && move_count > 0) {
-      generate_legal_moves(board, shared_moves + local_offset);
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < block_move_count; i += blockDim.x) {
-      staged_moves[block_move_start + i] = shared_moves[i];
-    }
-  } else {
-    if (active && move_count > 0) {
-      generate_legal_moves(board, staged_moves + move_start);
-    }
-  }
-}
-
-__global__ void materialize_children_kernel(
-    const GpuBoardPayload* payloads,
-    const GpuBoardState* states,
-    const Move* staged_moves,
-    const int* child_parents,
-    GpuBoardPayload* next_payloads,
-    GpuBoardState* next_states,
-    Color side_to_move,
-    int child_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= child_count) {
-    return;
-  }
-
-  const int parent_index = child_parents[index];
-  const Board board = unpack_gpu_board(payloads[parent_index], states[parent_index], side_to_move);
-  const Board child = make_move(board, staged_moves[index]);
-  next_payloads[index] = pack_gpu_payload(child);
-  next_states[index] = pack_gpu_state(child);
-}
-
-__device__ __forceinline__ NodeCount warp_reduce_sum(NodeCount value) {
-  for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
-    value += __shfl_down_sync(0xFFFFFFFFu, value, offset);
-  }
-  return value;
-}
-
-__global__ void count_leaf_moves_kernel(
-    const GpuBoardPayload* payloads,
-    const GpuBoardState* states,
-    NodeCount* total,
-    Color side_to_move,
-    int board_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-
-  const Board board = unpack_gpu_board(payloads[index], states[index], side_to_move);
-  NodeCount count = static_cast<NodeCount>(count_legal_moves(board));
-  count = warp_reduce_sum(count);
-
-  if ((threadIdx.x & (warpSize - 1)) == 0) {
-    atomicAdd(reinterpret_cast<unsigned long long*>(total), static_cast<unsigned long long>(count));
-  }
-}
-
-__global__ void fused_2level_leaf_kernel(
-    const GpuBoardPayload* payloads,
-    const GpuBoardState* states,
-    NodeCount* total,
-    Color side_to_move,
-    int board_count) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= board_count) {
-    return;
-  }
-
-  Move moves[kMaxMoves];
-  const Board board = unpack_gpu_board(payloads[index], states[index], side_to_move);
-  const int move_count = generate_legal_moves(board, moves);
-
-  NodeCount local_total = 0;
-  for (int i = 0; i < move_count; ++i) {
-    local_total += static_cast<NodeCount>(count_legal_moves(make_move(board, moves[i])));
-  }
-
-  local_total = warp_reduce_sum(local_total);
-  if ((threadIdx.x & (warpSize - 1)) == 0) {
-    atomicAdd(reinterpret_cast<unsigned long long*>(total), static_cast<unsigned long long>(local_total));
-  }
-}
-
-void check_cuda(cudaError_t error, const char* what) {
+void check_cuda(cudaError_t error, const char *what) {
   if (error != cudaSuccess) {
-    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(error));
+    throw std::runtime_error(std::string(what) + ": " +
+                             cudaGetErrorString(error));
   }
 }
-
-constexpr size_t kArenaAlignment = 256;
-
-GPU_PERFT_HD_INLINE constexpr size_t align_up(size_t value, size_t alignment) {
-  return (value + alignment - 1) & ~(alignment - 1);
-}
-
-template <typename T>
-struct DeviceBuffer {
-  T* ptr = nullptr;
-  size_t capacity = 0;
-
-  DeviceBuffer() = default;
-  DeviceBuffer(const DeviceBuffer&) = delete;
-  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-
-  DeviceBuffer(DeviceBuffer&& other) noexcept : ptr(other.ptr), capacity(other.capacity) {
-    other.ptr = nullptr;
-    other.capacity = 0;
-  }
-
-  DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
-    if (this != &other) {
-      release();
-      ptr = other.ptr;
-      capacity = other.capacity;
-      other.ptr = nullptr;
-      other.capacity = 0;
-    }
-    return *this;
-  }
-
-  ~DeviceBuffer() {
-    release();
-  }
-
-  void ensure(size_t count, const char* what) {
-    if (count <= capacity) {
-      return;
-    }
-
-    T* next = nullptr;
-    const size_t next_capacity = capacity == 0 ? count : std::max(count, capacity * 2);
-    check_cuda(cudaMalloc(reinterpret_cast<void**>(&next), next_capacity * sizeof(T)), what);
-    release();
-    ptr = next;
-    capacity = next_capacity;
-  }
-
-  void release() {
-    if (ptr != nullptr) {
-      cudaFree(ptr);
-      ptr = nullptr;
-      capacity = 0;
-    }
-  }
-};
-
-struct DeviceArena {
-  std::uint8_t* base = nullptr;
-  size_t capacity = 0;
-  size_t offset = 0;
-
-  DeviceArena() = default;
-  DeviceArena(const DeviceArena&) = delete;
-  DeviceArena& operator=(const DeviceArena&) = delete;
-
-  ~DeviceArena() {
-    release();
-  }
-
-  void ensure(size_t bytes, const char* what) {
-    if (bytes <= capacity) {
-      return;
-    }
-
-    std::uint8_t* next = nullptr;
-    const size_t next_capacity = capacity == 0 ? bytes : std::max(bytes, capacity * 2);
-    check_cuda(cudaMalloc(reinterpret_cast<void**>(&next), next_capacity), what);
-    release();
-    base = next;
-    capacity = next_capacity;
-  }
-
-  void reset() {
-    offset = 0;
-  }
-
-  template <typename T>
-  T* alloc(size_t count) {
-    const size_t start = align_up(offset, kArenaAlignment);
-    const size_t bytes = count * sizeof(T);
-    if (start + bytes > capacity) {
-      return nullptr;
-    }
-    offset = start + bytes;
-    return reinterpret_cast<T*>(base + start);
-  }
-
-  void release() {
-    if (base != nullptr) {
-      cudaFree(base);
-      base = nullptr;
-      capacity = 0;
-      offset = 0;
-    }
-  }
-};
-
 void initialize_device_slider_tables() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    check_cuda(
-        cudaMemcpyToSymbol(g_rook_slider_entries, rook_slider_entries_host(), sizeof(SliderEntry) * kBoardSquares),
-        "cudaMemcpyToSymbol rook slider entries");
-    check_cuda(
-        cudaMemcpyToSymbol(g_bishop_slider_entries, bishop_slider_entries_host(), sizeof(SliderEntry) * kBoardSquares),
-        "cudaMemcpyToSymbol bishop slider entries");
-    check_cuda(
-        cudaMemcpyToSymbol(g_rook_slider_lookup, rook_slider_lookup_host(), sizeof(Bitboard) * kRookSliderLookupTableSize),
-        "cudaMemcpyToSymbol rook slider lookup");
-    check_cuda(
-        cudaMemcpyToSymbol(g_bishop_slider_lookup, bishop_slider_lookup_host(), sizeof(Bitboard) * kBishopSliderLookupTableSize),
-        "cudaMemcpyToSymbol bishop slider lookup");
-  });
+  Lines lines[64]{};
+  for (int i = 0; i < 64; ++i) {
+    for (int j = 0; j < 64; ++j) {
+      if (i == j)
+        continue;
+      int dx = i % 8 - j % 8, dy = i / 8 - j / 8;
+      if (!dy)
+        lines[i].rank |= bit(j);
+      if (!dx)
+        lines[i].file |= bit(j);
+      if (dx == dy)
+        lines[i].diagonal |= bit(j);
+      if (dx == -dy)
+        lines[i].anti |= bit(j);
+    }
+  }
+  check_cuda(cudaMemcpyToSymbol(g_lines, lines, sizeof(lines)),
+             "upload attack masks");
 }
 
-}  // namespace
+} // namespace
 
 DeviceInfo query_device_info() {
   DeviceInfo info;
@@ -418,199 +64,488 @@ DeviceInfo query_device_info() {
   return info;
 }
 
-std::vector<NodeCount> gpu_perft_batch(const std::vector<Board>& boards, int depth, const GpuConfig& config) {
-  if (boards.empty()) {
-    return {};
+namespace {
+// Piece codes 1..6 in three planes. Clocks do not affect perft.
+struct Position {
+  Bitboard a, b, c, white;
+  unsigned state, root;
+  GPU_PERFT_HD_INLINE static Position pack(const Board &p, unsigned root) {
+    Bitboard t[6];
+    for (int i = 0; i < 6; ++i)
+      t[i] = p.pieces[White][i] | p.pieces[Black][i];
+    int ep = p.ep_square;
+    if (ep >= 0 && !(pawn_attacks_parallel(Color(p.side_to_move),
+                                           p.pieces[p.side_to_move][Pawn]) &
+                     bit(ep)))
+      ep = kNoSquare;
+    return {
+        t[Pawn] | t[Bishop] | t[Queen],
+        t[Knight] | t[Bishop] | t[King],
+        t[Rook] | t[Queen] | t[King],
+        p.occupied[White],
+        unsigned(p.side_to_move | (p.castling_rights << 1) | ((ep + 1) << 5)),
+        root};
+  }
+  // Mirror ranks while preserving files so castling retains its direction.
+  GPU_PERFT_HD_INLINE static Bitboard flip(Bitboard x) {
+#ifdef __CUDA_ARCH__
+    return (Bitboard(__byte_perm(unsigned(x), 0, 0x0123)) << 32) |
+           __byte_perm(unsigned(x >> 32), 0, 0x0123);
+#else
+    return __builtin_bswap64(x);
+#endif
   }
 
-  if (depth == 0) {
-    return std::vector<NodeCount>(boards.size(), 1);
+  GPU_PERFT_HD_INLINE Position reverse() const {
+    unsigned rights = (state >> 1) & 15;
+    unsigned ep = state >> 5;
+    return {flip(a),
+            flip(b),
+            flip(c),
+            flip((a | b | c) & ~white),
+            ((rights & 3) << 3) | ((rights & 12) >> 1) |
+                (ep ? (((ep - 1) ^ 56) + 1) << 5 : 0),
+            root};
   }
 
-  int device_count = 0;
-  check_cuda(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
-  if (device_count <= 0) {
-    throw std::runtime_error("No CUDA device available");
-  }
-
-  initialize_device_slider_tables();
-
-  if (config.stack_size_bytes > 0) {
-    check_cuda(
-        cudaDeviceSetLimit(cudaLimitStackSize, static_cast<size_t>(config.stack_size_bytes)),
-        "cudaDeviceSetLimit stack size");
-  }
-
-  Board* d_boards = nullptr;
-  NodeCount* d_counts = nullptr;
-  const auto boards_bytes = boards.size() * sizeof(Board);
-  const auto counts_bytes = boards.size() * sizeof(NodeCount);
-
-  check_cuda(cudaMalloc(&d_boards, boards_bytes), "cudaMalloc boards");
-  check_cuda(cudaMalloc(&d_counts, counts_bytes), "cudaMalloc counts");
-  check_cuda(cudaMemcpy(d_boards, boards.data(), boards_bytes, cudaMemcpyHostToDevice), "cudaMemcpy boards");
-
-  const int threads = config.threads_per_block > 0 ? config.threads_per_block : 256;
-  const int blocks = static_cast<int>((boards.size() + threads - 1) / threads);
-  perft_kernel<<<blocks, threads>>>(d_boards, d_counts, depth, static_cast<int>(boards.size()));
-  check_cuda(cudaGetLastError(), "perft kernel launch");
-  check_cuda(cudaDeviceSynchronize(), "perft kernel synchronize");
-
-  std::vector<NodeCount> counts(boards.size());
-  check_cuda(cudaMemcpy(counts.data(), d_counts, counts_bytes, cudaMemcpyDeviceToHost), "cudaMemcpy counts");
-  cudaFree(d_boards);
-  cudaFree(d_counts);
-  return counts;
-}
-
-NodeCount gpu_perft_sum_bfs(const std::vector<Board>& boards, int depth, const GpuConfig& config) {
-  if (boards.empty()) {
-    return 0;
-  }
-
-  if (depth == 0) {
-    return static_cast<NodeCount>(boards.size());
-  }
-
-  int device_count = 0;
-  check_cuda(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
-  if (device_count <= 0) {
-    throw std::runtime_error("No CUDA device available");
-  }
-
-  initialize_device_slider_tables();
-
-  if (config.stack_size_bytes > 0) {
-    check_cuda(
-        cudaDeviceSetLimit(cudaLimitStackSize, static_cast<size_t>(config.stack_size_bytes)),
-        "cudaDeviceSetLimit stack size");
-  }
-
-  const int threads = config.threads_per_block > 0 ? config.threads_per_block : 256;
-
-  Board* d_boards = nullptr;
-  DeviceBuffer<GpuBoardPayload> current_payloads;
-  DeviceBuffer<GpuBoardState> current_states;
-  DeviceBuffer<GpuBoardPayload> next_payloads;
-  DeviceBuffer<GpuBoardState> next_states;
-  DeviceBuffer<int> child_parents;
-  DeviceBuffer<Move> staged_moves;
-  DeviceArena scratch_arena;
-  const auto initial_bytes = boards.size() * sizeof(Board);
-  check_cuda(cudaMalloc(&d_boards, initial_bytes), "cudaMalloc bfs boards");
-  check_cuda(cudaMemcpy(d_boards, boards.data(), initial_bytes, cudaMemcpyHostToDevice), "cudaMemcpy bfs boards");
-  current_payloads.ensure(boards.size(), "cudaMalloc bfs payloads");
-  current_states.ensure(boards.size(), "cudaMalloc bfs states");
-
-  int current_count = static_cast<int>(boards.size());
-  int remaining_depth = depth;
-  Color current_color = static_cast<Color>(boards.front().side_to_move);
-
-  {
-    const int blocks = (current_count + threads - 1) / threads;
-    pack_boards_kernel<<<blocks, threads>>>(d_boards, current_payloads.ptr, current_states.ptr, current_count);
-    check_cuda(cudaGetLastError(), "pack boards kernel launch");
-    check_cuda(cudaDeviceSynchronize(), "pack boards synchronize");
-    cudaFree(d_boards);
-  }
-
-  while (remaining_depth > 2) {
-    const int blocks = (current_count + threads - 1) / threads;
-
-    size_t scan_temp_bytes = 0;
-    check_cuda(
-        cub::DeviceScan::InclusiveSum(nullptr, scan_temp_bytes, (int*)nullptr, (int*)nullptr, current_count),
-        "cub::DeviceScan::InclusiveSum size query");
-    const size_t scratch_bytes =
-        align_up(static_cast<size_t>(current_count) * sizeof(int), kArenaAlignment) +
-        align_up(static_cast<size_t>(current_count) * sizeof(int), kArenaAlignment) +
-        align_up(scan_temp_bytes, kArenaAlignment);
-    scratch_arena.ensure(scratch_bytes, "cudaMalloc bfs scratch arena");
-    scratch_arena.reset();
-    int* d_move_counts = scratch_arena.alloc<int>(current_count);
-    int* d_move_ends = scratch_arena.alloc<int>(current_count);
-    void* d_scan_temp = scratch_arena.alloc<std::uint8_t>(scan_temp_bytes);
-
-    count_legal_moves_kernel<<<blocks, threads>>>(
-        current_payloads.ptr, current_states.ptr, d_move_counts, current_color, current_count);
-    check_cuda(cudaGetLastError(), "count legal moves kernel launch");
-
-    check_cuda(
-        cub::DeviceScan::InclusiveSum(d_scan_temp, scan_temp_bytes, d_move_counts, d_move_ends, current_count),
-        "cub::DeviceScan::InclusiveSum");
-
-    int last_end = 0;
-    check_cuda(
-        cudaMemcpy(&last_end, d_move_ends + current_count - 1, sizeof(int), cudaMemcpyDeviceToHost),
-        "cudaMemcpy bfs last end");
-    const int next_count = last_end;
-
-    if (next_count == 0) {
-      return 0;
+  // The moving side always owns the low ranks. Update all three planes
+  // directly, clearing the destination even for ordinary captures.
+  GPU_PERFT_HD_INLINE Position child(Move m) const {
+    Bitboard from = bit(m.from()), to = bit(m.to());
+    Bitboard keep = ~(from | to);
+    Bitboard x = (a & keep) | ((a & from) ? to : 0);
+    Bitboard y = (b & keep) | ((b & from) ? to : 0);
+    Bitboard z = (c & keep) | ((c & from) ? to : 0);
+    Bitboard us = (white ^ from) | to;
+    unsigned rights = (state >> 1) & 15;
+    if (from & bit(SQ_E1))
+      rights &= ~3u;
+    if (from & bit(SQ_H1))
+      rights &= ~1u;
+    if (from & bit(SQ_A1))
+      rights &= ~2u;
+    if (to & bit(SQ_H8))
+      rights &= ~4u;
+    if (to & bit(SQ_A8))
+      rights &= ~8u;
+    unsigned ep = 0;
+    if (m.kind() == MoveDoublePush &&
+        ((east_one(to) | west_one(to)) & a & ~(b | c | white)))
+      ep = m.to() - 7;
+    if (m.kind() == MoveEnPassant)
+      x &= ~(to >> 8);
+    if (m.is_promotion()) {
+      unsigned code = unsigned(m.promotion_piece()) + 1;
+      x = (x & ~to) | ((code & 1) ? to : 0);
+      y |= (code & 2) ? to : 0;
+      z |= (code & 4) ? to : 0;
     }
-
-    next_payloads.ensure(next_count, "cudaMalloc bfs next payloads");
-    next_states.ensure(next_count, "cudaMalloc bfs next states");
-    child_parents.ensure(next_count, "cudaMalloc bfs child parents");
-    staged_moves.ensure(next_count, "cudaMalloc bfs staged moves");
-
-    const int child_blocks = (next_count + threads - 1) / threads;
-    interval_expand_parents_kernel<<<blocks, threads>>>(
-        d_move_ends, child_parents.ptr, current_count, next_count);
-    check_cuda(cudaGetLastError(), "interval expand parents kernel launch");
-
-    const size_t staged_shared_bytes = static_cast<size_t>(threads) * 32 * sizeof(Move);
-    generate_staged_moves_kernel<<<blocks, threads, staged_shared_bytes>>>(
-        current_payloads.ptr,
-        current_states.ptr,
-        d_move_ends,
-        staged_moves.ptr,
-        current_color,
-        current_count);
-    check_cuda(cudaGetLastError(), "generate staged moves kernel launch");
-
-    materialize_children_kernel<<<child_blocks, threads>>>(
-        current_payloads.ptr,
-        current_states.ptr,
-        staged_moves.ptr,
-        child_parents.ptr,
-        next_payloads.ptr,
-        next_states.ptr,
-        current_color,
-        next_count);
-    check_cuda(cudaGetLastError(), "materialize children kernel launch");
-    check_cuda(cudaDeviceSynchronize(), "materialize children synchronize");
-
-    std::swap(current_payloads, next_payloads);
-    std::swap(current_states, next_states);
-    current_count = next_count;
-    current_color = opposite(current_color);
-    --remaining_depth;
+    if (m.kind() == MoveKingCastle || m.kind() == MoveQueenCastle) {
+      Bitboard rook = m.kind() == MoveKingCastle ? 0xa0ULL : 0x09ULL;
+      z ^= rook;
+      us ^= rook;
+    }
+    return Position{x, y, z, us, (rights << 1) | (ep << 5), root}.reverse();
   }
 
-  NodeCount* d_total = nullptr;
-  check_cuda(cudaMalloc(&d_total, sizeof(NodeCount)), "cudaMalloc bfs total");
-  check_cuda(cudaMemset(d_total, 0, sizeof(NodeCount)), "cudaMemset bfs total");
-
-  const int blocks = (current_count + threads - 1) / threads;
-  if (remaining_depth == 1) {
-    count_leaf_moves_kernel<<<blocks, threads>>>(
-        current_payloads.ptr, current_states.ptr, d_total, current_color, current_count);
-    check_cuda(cudaGetLastError(), "count leaf moves kernel launch");
-  } else if (remaining_depth == 2) {
-    fused_2level_leaf_kernel<<<blocks, threads>>>(
-        current_payloads.ptr, current_states.ptr, d_total, current_color, current_count);
-    check_cuda(cudaGetLastError(), "fused 2level leaf kernel launch");
-  } else {
-    throw std::runtime_error("unexpected BFS leaf depth");
+  template <bool Normalized = false> GPU_PERFT_HD_INLINE Board unpack() const {
+    Board p{};
+    p.side_to_move = Normalized ? 0 : (state & 1);
+    p.castling_rights = (state >> 1) & 15;
+    p.ep_square = int(state >> 5) - 1;
+    p.occupied_all = a | b | c;
+    p.occupied[White] = white;
+    p.occupied[Black] = p.occupied_all & ~white;
+    for (int i = 0; i < 2; ++i) {
+      auto m = p.occupied[i];
+      auto *t = p.pieces[i];
+      t[Pawn] = m & a & ~(b | c);
+      t[Knight] = m & b & ~(a | c);
+      t[Bishop] = m & a & b;
+      t[Rook] = m & c & ~(a | b);
+      t[Queen] = m & a & c;
+      t[King] = m & b & c;
+    }
+    return p;
   }
-  check_cuda(cudaDeviceSynchronize(), "leaf kernel synchronize");
+};
+static_assert(sizeof(Position) == 40);
 
-  NodeCount total = 0;
-  check_cuda(cudaMemcpy(&total, d_total, sizeof(NodeCount), cudaMemcpyDeviceToHost), "cudaMemcpy bfs total");
+// Two 16-bit moves per bank word. Each lane owns one column.
+// Rare high-mobility boards replay generation for the next window.
+struct Window {
+  unsigned *words;
+  unsigned first;
+  struct Writer {
+    unsigned *words;
+    unsigned index;
+    __device__ void operator=(Move m) {
+      if (index < 64) {
+        unsigned &word = words[(index >> 1) * blockDim.x];
+        word =
+            (index & 1) ? word | (unsigned(m.value) << 16) : unsigned(m.value);
+      }
+    }
+  };
+  __device__ Writer operator[](unsigned index) const {
+    return {words, index - first};
+  }
+  __device__ Move get(unsigned j) const {
+    return Move(words[((j - first) >> 1) * blockDim.x] >> ((j & 1) * 16));
+  }
+};
 
-  cudaFree(d_total);
-  return total;
+// Every lane participates, including padding lanes in the last warp.
+__global__ void expand_standard(const Position *input, unsigned n,
+                                Position *output, unsigned capacity,
+                                unsigned *size) {
+  unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  unsigned lane = threadIdx.x % 32;
+  Move moves[kMaxMoves];
+  Board board{};
+  unsigned count = 0, root = 0;
+  if (i < n) {
+    auto p = input[i];
+    root = p.root;
+    board = p.unpack();
+    count = generate_legal_moves(board, moves);
+  }
+  unsigned prefix = count;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    unsigned x = __shfl_up_sync(0xffffffff, prefix, d);
+    if (lane >= d)
+      prefix += x;
+  }
+  unsigned base = 0;
+  if (lane == 31)
+    base = atomicAdd(size, prefix);
+  base = __shfl_sync(0xffffffff, base, 31);
+  if (base + prefix > capacity)
+    return;
+  for (unsigned j = 0; j < count; ++j)
+    output[base + prefix - count + j] =
+        Position::pack(make_move(board, moves[j]), root);
 }
 
-}  // namespace gpu_perft
+// Every lane participates, including padding lanes in the last warp.
+__global__ void __launch_bounds__(256, 2)
+    expand(const Position *input, unsigned n, Position *output,
+           unsigned capacity, unsigned *size) {
+  unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  unsigned lane = threadIdx.x % 32;
+  extern __shared__ unsigned pool[];
+  Window moves{pool + threadIdx.x, 0};
+  Position p{};
+  unsigned count = 0;
+  if (i < n) {
+    p = input[i];
+    const Board board = p.unpack<true>();
+    count = detail::generate_legal_moves<White>(board, moves);
+  }
+  unsigned prefix = count;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    unsigned x = __shfl_up_sync(0xffffffff, prefix, d);
+    if (lane >= d)
+      prefix += x;
+  }
+  unsigned base = 0;
+  if (lane == 31)
+    base = atomicAdd(size, prefix);
+  base = __shfl_sync(0xffffffff, base, 31);
+  if (base + prefix > capacity)
+    return;
+  for (unsigned j = 0; j < count; ++j) {
+    if (j == moves.first + 64) {
+      moves.first = j;
+      const Board board = p.unpack<true>();
+      detail::generate_legal_moves<White>(board, moves);
+    }
+    output[base + prefix - count + j] = p.child(moves.get(j));
+  }
+}
+
+using Total = unsigned long long;
+// Total searches reuse the root field as a path multiplicity. Each bucket
+// holds a representative index and weight in one indivisible update.
+// Never merge on a hash alone. If a weight fills up, use another bucket.
+__global__ void group_positions(const Position *input, unsigned n, Total *table,
+                                unsigned mask) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  Position p = input[i];
+  Bitboard h = (p.a * 0x9e3779b97f4a7c15ULL) ^ (p.b * 0xbf58476d1ce4e5b9ULL) ^
+               (p.c * 0x94d049bb133111ebULL) ^ p.white ^ p.state;
+  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  unsigned slot = unsigned(h ^ (h >> 32)) & mask;
+  Total weight = Total(p.root) << 32;
+  for (;; slot = (slot + 1) & mask) {
+    Total old = atomicCAS(table + slot, 0ULL, weight | i);
+    if (!old)
+      return;
+    Position q = input[unsigned(old)];
+    if (p.a != q.a || p.b != q.b || p.c != q.c || p.white != q.white ||
+        p.state != q.state)
+      continue;
+    while (old <= ~Total(0) - weight) {
+      Total seen = atomicCAS(table + slot, old, old + weight);
+      if (seen == old)
+        return;
+      old = seen;
+    }
+  }
+}
+
+__global__ void compact_positions(const Position *input, Position *output,
+                                  const Total *table, unsigned slots,
+                                  unsigned *size) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= slots || !table[i])
+    return;
+  Total entry = table[i];
+  Position p = input[unsigned(entry)];
+  p.root = unsigned(entry >> 32);
+  output[atomicAdd(size, 1u)] = p;
+}
+
+template <bool Two, bool Split, bool Packed>
+__global__ void __launch_bounds__(256, 2)
+    finish(const Position *input, unsigned n, Total *totals,
+           unsigned *overflow) {
+  unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  Total sum = 0;
+  unsigned root = 0;
+  if (i < n) {
+    auto p = input[i];
+    root = p.root;
+    if constexpr (!Packed) {
+      const Board board = p.unpack();
+      if constexpr (Two) {
+        Move moves[kMaxMoves];
+        int count = generate_legal_moves(board, moves);
+        for (int j = 0; j < count; ++j)
+          sum += count_legal_moves(make_move(board, moves[j]));
+      } else
+        sum = count_legal_moves(board);
+    } else if constexpr (Two) {
+      extern __shared__ unsigned pool[];
+      Window moves{pool + threadIdx.x, 0};
+      unsigned count;
+      do {
+        const Board board = p.unpack<true>();
+        count = detail::generate_legal_moves<White>(board, moves);
+        const unsigned end = min(count, moves.first + 64);
+        for (unsigned j = moves.first; j < end; ++j) {
+          const Board reply = p.child(moves.get(j)).unpack<true>();
+          sum += detail::count_legal_moves<White>(reply);
+        }
+        moves.first += 64;
+      } while (moves.first < count);
+    } else {
+      const Board board = p.unpack<true>();
+      sum = detail::count_legal_moves<White>(board);
+    }
+  }
+  if constexpr (!Split) {
+    sum *= root;
+    root = 0;
+  }
+  // Siblings usually share a root. Mixed warps accumulate individually.
+  if (!Split ||
+      __all_sync(0xffffffff, root == __shfl_sync(0xffffffff, root, 0))) {
+#pragma unroll
+    for (int d = 16; d; d /= 2)
+      sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (threadIdx.x % 32)
+      return;
+  }
+  // A warp contributes at most 32 * 256^2 * (2^32-1). Only
+  // a carry out of the low limb requires a second atomic operation.
+  if (sum && atomicAdd(totals + 2ull * root, sum) > ~Total(0) - sum &&
+      atomicAdd(totals + 2ull * root + 1, 1ULL) == ~Total(0))
+    atomicExch(overflow, 1u);
+}
+
+template <class T> struct Buffer {
+  T *data = nullptr;
+  explicit Buffer(size_t n) {
+    check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
+  }
+  Buffer(const Buffer &) = delete;
+  ~Buffer() { cudaFree(data); }
+};
+
+struct Search {
+  Position *arena;
+  unsigned capacity;
+  unsigned threads;
+  unsigned *size;
+  Total *totals;
+  bool split;
+  Position *scratch;
+  Total *table;
+  bool packed;
+
+  void visit(const Position *input, unsigned n, int depth) {
+    if (!n)
+      return;
+    unsigned blocks = (n + threads - 1) / threads;
+    if (depth == 1 || (depth == 2 && n >= 65536)) {
+#define LAUNCH(two, divide)                                                    \
+  if (packed)                                                                  \
+    finish<two, divide, true><<<blocks, threads, two ? threads * 128 : 0>>>(   \
+        input, n, totals, size + 1);                                           \
+  else                                                                         \
+    finish<two, divide, false><<<blocks, threads>>>(input, n, totals, size + 1)
+      if (depth == 1) {
+        if (split) {
+          LAUNCH(false, true);
+        } else {
+          LAUNCH(false, false);
+        }
+      } else {
+        if (split) {
+          LAUNCH(true, true);
+        } else {
+          LAUNCH(true, false);
+        }
+      }
+#undef LAUNCH
+      check_cuda(cudaGetLastError(), "count leaves");
+      return;
+    }
+    if (n > (1u << 23)) {
+      visit(input, n / 2, depth);
+      visit(input + n / 2, n - n / 2, depth);
+      return;
+    }
+    // Only this level's output is speculative. No totals are touched until
+    // the entire range fits. Retry smaller ranges using the same storage.
+    check_cuda(cudaMemset(size, 0, sizeof(unsigned)), "clear frontier size");
+    bool merge = scratch && depth >= 3 && n >= 256;
+    if (!packed)
+      expand_standard<<<blocks, threads>>>(input, n, merge ? scratch : arena,
+                                           capacity, size);
+    else
+      expand<<<blocks, threads, threads * 128>>>(
+          input, n, merge ? scratch : arena, capacity, size);
+    check_cuda(cudaGetLastError(), "expand frontier");
+    unsigned children;
+    check_cuda(
+        cudaMemcpy(&children, size, sizeof(children), cudaMemcpyDeviceToHost),
+        "read frontier size");
+    if (children > capacity) {
+      unsigned chunk = std::max(
+          1u, unsigned(size_t(n) * capacity * 9 / (size_t(children) * 10)));
+      for (unsigned start = 0; start < n; start += chunk)
+        visit(input + start, std::min(chunk, n - start), depth);
+      return;
+    }
+    if (merge && children) {
+      unsigned slots = 2;
+      while (slots < children * 2)
+        slots *= 2;
+      check_cuda(cudaMemset(table, 0, slots * sizeof(Total)),
+                 "clear transpositions");
+      check_cuda(cudaMemset(size, 0, sizeof(unsigned)), "clear unique count");
+      group_positions<<<(children + 255) / 256, 256>>>(scratch, children, table,
+                                                       slots - 1);
+      check_cuda(cudaGetLastError(), "group positions");
+      compact_positions<<<(slots + 255) / 256, 256>>>(scratch, arena, table,
+                                                      slots, size);
+      check_cuda(cudaGetLastError(), "compact positions");
+      check_cuda(
+          cudaMemcpy(&children, size, sizeof(children), cudaMemcpyDeviceToHost),
+          "read unique count");
+    }
+    Search next = *this;
+    next.arena += capacity;
+    next.visit(arena, children, depth - 1);
+  }
+};
+
+std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
+                              const GpuConfig &config, bool split) {
+  if (boards.empty())
+    return {};
+  if (depth < 0)
+    throw std::invalid_argument("negative perft depth");
+  size_t roots = split ? boards.size() : 1;
+  if (depth == 0)
+    return std::vector<NodeCount>(roots, split ? 1 : boards.size());
+  if (roots > 0xffffffffu)
+    throw std::overflow_error("too many roots");
+  initialize_device_slider_tables();
+  if (config.stack_size_bytes > 0)
+    check_cuda(cudaDeviceSetLimit(cudaLimitStackSize, config.stack_size_bytes),
+               "set stack size");
+  unsigned threads = std::clamp(config.threads_per_block, 32, 256) / 32 * 32;
+  Buffer<Total> totals(2 * roots);
+  Buffer<unsigned> counters(2);
+  check_cuda(cudaMemset(totals.data, 0, 2 * roots * sizeof(Total)),
+             "clear totals");
+  check_cuda(cudaMemset(counters.data, 0, 2 * sizeof(unsigned)),
+             "clear counters");
+  size_t free, total;
+  check_cuda(cudaMemGetInfo(&free, &total), "query free memory");
+  // Keep the 32-bit reservation counter safe even at maximum fanout.
+  bool cache = config.cache && !split && depth >= 3;
+  unsigned capacity = std::min<size_t>(
+      cache && config.large_frontier ? 1u << 25 : 1u << 22,
+      (free / 5 * 3) / sizeof(Position) / (size_t(depth) + (cache ? 2 : 0)));
+  if (cache && capacity)
+    capacity = 1u << (31 - __builtin_clz(capacity));
+  if (capacity < kMaxMoves)
+    throw std::runtime_error("insufficient GPU memory for perft");
+  size_t batch = std::min<size_t>(capacity, boards.size());
+  Buffer<Position> storage(batch + size_t(depth - 1) * capacity);
+  Buffer<Position> scratch(cache ? capacity : 1);
+  Buffer<Total> table(cache ? capacity * 2 : 1);
+  Search traversal{storage.data + batch,
+                   capacity,
+                   threads,
+                   counters.data,
+                   totals.data,
+                   split,
+                   cache ? scratch.data : nullptr,
+                   table.data,
+                   config.packed};
+  std::vector<Position> host(batch);
+  for (size_t start = 0; start < boards.size(); start += batch) {
+    unsigned n = std::min(batch, boards.size() - start);
+    for (unsigned i = 0; i < n; ++i) {
+      host[i] = Position::pack(boards[start + i], split ? start + i : 1);
+      if (config.packed && (host[i].state & 1))
+        host[i] = host[i].reverse();
+    }
+    check_cuda(cudaMemcpy(storage.data, host.data(), n * sizeof(Position),
+                          cudaMemcpyHostToDevice),
+               "upload roots");
+    traversal.visit(storage.data, n, depth);
+  }
+  std::vector<NodeCount> result(roots);
+  static_assert(sizeof(NodeCount) == 2 * sizeof(Total) &&
+                __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+  check_cuda(cudaMemcpy(result.data(), totals.data, 2 * roots * sizeof(Total),
+                        cudaMemcpyDeviceToHost),
+             "download totals");
+  unsigned overflow;
+  check_cuda(cudaMemcpy(&overflow, counters.data + 1, sizeof(unsigned),
+                        cudaMemcpyDeviceToHost),
+             "check overflow");
+  if (overflow)
+    throw std::overflow_error("perft exceeds 128 bits");
+  return result;
+}
+} // namespace
+std::vector<NodeCount> gpu_perft_batch(const std::vector<Board> &boards,
+                                       int depth, const GpuConfig &config) {
+  return search(boards, depth, config, true);
+}
+NodeCount gpu_perft_sum_bfs(const std::vector<Board> &boards, int depth,
+                            const GpuConfig &config) {
+  return boards.empty() ? 0 : search(boards, depth, config, false).front();
+}
+} // namespace gpu_perft
