@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -246,13 +247,50 @@ __device__ __forceinline__ void collect(const Position &p, Total hash,
   }
 }
 
-// The top hash bits choose a partition. Slots use the low bits only, so every
-// partition spreads over the whole table.
+// Hashes the pieces of the side that is not to move. A quiet move leaves them
+// alone, so all quiet predecessors of a position share this key. Grouping
+// parents by it brings equal children together.
+__device__ __forceinline__ Total waiting_key(const Position &p) {
+  Total h = ((p.a & ~p.white) * 0x9e3779b97f4a7c15ULL) ^
+            ((p.b & ~p.white) * 0xbf58476d1ce4e5b9ULL) ^
+            ((p.c & ~p.white) * 0x94d049bb133111ebULL);
+  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  return h ^ (h >> 27);
+}
+
+// Captures do change the waiting side. Few of them take pawns, so parents are
+// ordered by the waiting pawns first and by all waiting pieces second.
+constexpr unsigned group_count = 1u << 12;
+__device__ __forceinline__ unsigned waiting_group(const Position &p) {
+  const Bitboard pawns = p.a & ~(p.b | p.c | p.white);
+  const unsigned high = unsigned((pawns * 0x9e3779b97f4a7c15ULL) >> 58);
+  return (high << 6) | (unsigned(waiting_key(p)) & 63);
+}
+
+__global__ void count_groups(const Position *input, unsigned n,
+                             unsigned *groups) {
+  const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i < n)
+    atomicAdd(groups + waiting_group(input[i]), 1u);
+}
+
+// `groups` holds the first free place of each group.
+__global__ void order_groups(const Position *input, unsigned n,
+                             unsigned *groups, unsigned *order) {
+  const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i < n)
+    order[atomicAdd(groups + waiting_group(input[i]),
+                    1u)] = i;
+}
+
 constexpr unsigned max_partitions = 64;
 
-// Expands parents straight into a shared table, keeping one partition.
+// Expands parents straight into a shared table, keeping one partition. The
+// partition depends on the side that has just moved. It waits during the next
+// ply, so separate partitions have few children in common.
 __global__ void __launch_bounds__(256, 2)
-    expand_into(const Position *input, unsigned n, Position *dense,
+    expand_into(const Position *input, const unsigned *order, unsigned first,
+                unsigned n, Position *dense,
                 Total *slots, unsigned mask, unsigned *used, unsigned part,
                 unsigned parts) {
   const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
@@ -260,7 +298,7 @@ __global__ void __launch_bounds__(256, 2)
     return;
   extern __shared__ unsigned pool[];
   Window moves{pool + threadIdx.x, 0};
-  const Position p = input[i];
+  const Position p = input[order ? order[first + i] : first + i];
   unsigned count;
   do {
     const Board board = p.unpack<true>();
@@ -268,9 +306,10 @@ __global__ void __launch_bounds__(256, 2)
     const unsigned end = min(count, moves.first + 64);
     for (unsigned j = moves.first; j < end; ++j) {
       const Position child = p.child(moves.get(j));
-      const Total hash = position_hash(child);
-      if ((unsigned(hash >> 48) * parts) >> 16 == part)
-        collect(child, hash, dense, slots, mask, used);
+      if (parts > 1 &&
+          (unsigned(waiting_key(child) >> 48) * parts) >> 16 != part)
+        continue;
+      collect(child, position_hash(child), dense, slots, mask, used);
     }
     moves.first += 64;
   } while (moves.first < count);
@@ -520,6 +559,7 @@ __global__ void __launch_bounds__(256, 2)
 
 template <class T> struct Buffer {
   T *data = nullptr;
+  size_t size = 0;
   explicit Buffer(size_t n) { allocate(n); }
   Buffer(const Buffer &) = delete;
   ~Buffer() { release(); }
@@ -527,11 +567,13 @@ template <class T> struct Buffer {
     release();
     if (n)
       check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
+    size = n;
   }
   void release() {
     if (data)
       cudaFree(data);
     data = nullptr;
+    size = 0;
   }
 };
 
@@ -604,6 +646,7 @@ struct Search {
   // Shared tables for the last merged levels, the deepest one first.
   LeafTable *tables;
   int table_count;
+  Buffer<unsigned> *order;
   bool fast;
   unsigned *move_queue;
   // False below a level that had to be split to fit.
@@ -654,22 +697,50 @@ struct Search {
       reserve += tables[level].limit ? 0 : capacity;
     table_at(depth)->start(parents, whole, capacity, reserve);
   }
+  // Lists the parents group by group.
+  void sort_parents(const Position *input, unsigned n) {
+    if (order->size < n)
+      order->allocate(n);
+    Buffer<unsigned> groups(group_count);
+    std::vector<unsigned> first(group_count);
+    const size_t bytes = group_count * sizeof(unsigned);
+    check_cuda(cudaMemset(groups.data, 0, bytes), "clear groups");
+    count_groups<<<(n + 255) / 256, 256>>>(input, n, groups.data);
+    check_cuda(cudaGetLastError(), "count groups");
+    check_cuda(cudaMemcpy(first.data(), groups.data, bytes,
+                          cudaMemcpyDeviceToHost),
+               "read group sizes");
+    std::exclusive_scan(first.begin(), first.end(), first.begin(), 0u);
+    check_cuda(cudaMemcpy(groups.data, first.data(), bytes,
+                          cudaMemcpyHostToDevice),
+               "write group offsets");
+    order_groups<<<(n + 255) / 256, 256>>>(input, n, groups.data, order->data);
+    check_cuda(cudaGetLastError(), "order parents");
+  }
+
   // Expands parents into the shared table of this level. If their children are
-  // likely to overflow it, sweep the parents once per hash partition. Equal
-  // positions then always meet, and each is searched only once.
+  // likely to overflow it, the last level takes the parents in groups with few
+  // common children. Levels above sweep the parents once per partition, chosen
+  // so that the level below can group them in turn.
   void collect_children(const Position *input, unsigned n, int depth) {
     LeafTable *leaves = table_at(depth);
-    if (!leaves->limit)
-      start(depth, n, complete);
     unsigned parts = 1;
+    bool sorted = false;
     if (const LeafTable *above = table_at(depth + 1); above && above->parents) {
       // Successive levels grow at similar rates.
-      const double growth = above->count / above->parents;
-      const double expected = 1.1 * growth * n;
-      if (expected > leaves->limit)
-        parts = unsigned(std::min<double>(max_partitions,
-                                          expected / leaves->limit + 1));
+      const double expected = 1.2 * above->count / above->parents * n;
+      const unsigned limit = leaves->limit ? leaves->limit : leaves->maximum;
+      if (expected > limit) {
+        sorted = depth == collect_depth();
+        if (!sorted)
+          parts = unsigned(
+              std::min<double>(max_partitions, expected / limit + 1));
+      }
     }
+    if (sorted)
+      sort_parents(input, n);
+    if (!leaves->limit)
+      start(depth, n, complete);
     const auto flush = [&] {
       drain(depth);
       start(depth, n, false);
@@ -690,7 +761,8 @@ struct Search {
             std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
         expand_into<<<(chunk + threads - 1) / threads, threads,
                       threads * 128>>>(
-            input + done, chunk, leaves->dense.data, leaves->slots.data,
+            input, sorted ? order->data : nullptr, done, chunk,
+            leaves->dense.data, leaves->slots.data,
             2 * leaves->limit - 1, leaves->used, part, parts);
         check_cuda(cudaGetLastError(), "collect shared positions");
         check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
@@ -868,13 +940,15 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
   }
   // Upper levels hold far fewer positions. Merging them completely removes
   // repeated work from every level below.
-  int levels = !limit ? 0 : queue ? std::clamp(depth - 8, 1, 3) : 1;
+  int levels = !limit ? 0 : queue ? std::clamp(depth - 8, 1, 4) : 1;
   while (levels > 1 && !LeafTable::affordable(1, size_t(levels) * capacity))
     --levels;
   Buffer<unsigned> table_counts(std::max(levels, 1));
-  LeafTable tables[3] = {{table_counts.data, limit},
+  Buffer<unsigned> order(0);
+  LeafTable tables[4] = {{table_counts.data, limit},
                          {table_counts.data + 1, limit},
-                         {table_counts.data + 2, limit}};
+                         {table_counts.data + 2, limit},
+                         {table_counts.data + 3, limit}};
   Search traversal{storage.data + batch,
                    capacity,
                    threads,
@@ -886,6 +960,7 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                    config.packed,
                    tables,
                    levels,
+                   &order,
                    config.fast_count,
                    moves.data};
   auto begin = std::chrono::steady_clock::now();

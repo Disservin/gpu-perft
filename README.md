@@ -11,6 +11,34 @@ Modern CUDA chess perft prototype with:
 - split perft output per move
 - CMake-based build
 
+## Benchmarks
+
+Whole-search times on an RTX 4090 with 24 GB. *With TT* is the default mode,
+which merges equal positions. *Without TT* is `--no-cache`, which visits every
+path. Speeds divide all represented paths by the search time, so the rate with
+TT includes repeated positions that were searched only once.
+
+| Position | Depth | Nodes | With TT | Speed | Without TT | Speed | TT gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Startpos | 8 | 84,998,978,956 | 0.200 s | 426 bnps | 0.214 s | 397 bnps | 1.1× |
+| Startpos | 9 | 2,439,530,234,167 | 0.326 s | 7.49 tnps | 1.36 s | 1.79 tnps | 4.2× |
+| Startpos | 10 | 69,352,859,712,417 | 1.74 s | 39.9 tnps | 35.0 s | 1.98 tnps | 20× |
+| Startpos | 11 | 2,097,651,003,696,806 | 15.8 s | 133 tnps | – | – | – |
+| Startpos | 12 | 62,854,969,236,701,747 | 169 s | 372 tnps | – | – | – |
+| Kiwipete | 7 | 374,190,009,323 | 0.216 s | 1.73 tnps | 0.307 s | 1.22 tnps | 1.4× |
+| Kiwipete | 8 | 15,493,944,087,984 | 1.25 s | 12.4 tnps | – | – | – |
+| Position 3 | 10 | 860,322,602,309 | 0.261 s | 3.30 tnps | 1.80 s | 479 bnps | 6.9× |
+| Position 3 | 11 | 14,621,463,323,674 | 0.605 s | 24.2 tnps | 26.6 s | 550 bnps | 44× |
+
+A dash means not measured. Startpos 9 and 10, Position 3 depth 10 and Kiwipete
+depth 7 without TT are medians of three runs. The others are single runs. The
+numbers were collected during development, so not all come from the same
+commit. About 0.15 s of every search is CUDA starting up, which dominates the
+short ones.
+
+- Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`
+- Position 3: `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1`
+
 ## Build
 
 ```bash
@@ -107,7 +135,7 @@ batch could exceed its capacity and at search completion.
 
 Tables are allocated on first use and sized from the search. Each may take up
 to 224 MiB through depth 7, 1.75 GiB at depth 8 and 7 GiB beyond. Depth 10 uses
-two tables and greater depths use three. Allocations shrink according to
+two tables, depth 11 three and greater depths four. Allocations shrink according to
 available memory. No results persist between runs.
 
 ```bash

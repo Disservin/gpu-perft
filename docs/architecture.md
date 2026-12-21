@@ -105,8 +105,8 @@ paths.
 
 Shared tables retain representatives across batches. The last one holds
 positions with three plies left. Sharing at two plies would cost more in table
-lookups than bulk counting saves. From depth 10 a second table, and from depth
-11 a third, merge the levels above, so repeated positions are not expanded
+lookups than bulk counting saves. From depth 10 a second table, from depth
+11 a third and from depth 12 a fourth merge the levels above, so repeated positions are not expanded
 again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
 up, so it cannot overflow. A full table drains, and the tables drain from the
@@ -115,11 +115,24 @@ sized from the number of parents, up to 2^27 positions (7 GiB) and subject to
 free memory. Tables live for one search. Cached NPS therefore measures all
 represented paths, including repeated positions.
 
-A level with more unique positions than its table holds is swept once per hash
-partition. Equal positions then always meet, and each is finished once. The
-growth of the level above predicts the number of partitions, up to 64. Without
-partitions startpos depth 11 finished 1.83 billion positions at ply eight, of
-which about 0.99 billion are distinct.
+Some levels have more unique positions than their table holds. Splitting them
+arbitrarily repeats work, because equal positions then land in different fills
+and are searched again. The split instead follows the side that is not moving.
+A quiet move leaves its pieces alone, so all quiet predecessors of a position
+agree on them.
+
+- The last level takes its parents in groups that share the waiting side's
+  pawns and then all its pieces. Equal children arrive close together, and one
+  sweep is enough. Only captures and group boundaries let duplicates through.
+- Levels above sweep their parents once per partition, up to 64. The partition
+  depends on the pieces of the side that has just moved. That side waits during
+  the next ply, so separate partitions have few children in common.
+
+The growth of the level above predicts whether a level will overflow. Startpos
+depth 11 finishes 1.05 billion positions at ply eight, of which 0.99 billion
+are distinct. At depth 12, partitions by position hash finished 3.14 billion
+positions for each filled table at ply eight. Following the waiting side
+finishes 1.14 billion.
 
 ### Uncached totals
 
@@ -147,7 +160,8 @@ except where noted. The previous engine is commit `4624cdb`. All totals agree.
 | Startpos D9, default | 1.431 s | 0.321 s | 4.5× |
 | Kiwipete D8, default | 8.544 s | 1.306 s | 6.5× |
 | Startpos D10, default (previous: one run) | 34.606 s | 1.729 s | 20× |
-| Startpos D11, default (two runs) | not measured | 16.3 s | |
+| Startpos D11, default (one run) | not measured | 15.8 s | |
+| Startpos D12, default (one run) | not measured | 169.1 s | |
 
 Uncached startpos D9 now runs at 1,799 GN/s. The externally reported
 841 GN/s is a comparison target. Its timing boundaries have not been
