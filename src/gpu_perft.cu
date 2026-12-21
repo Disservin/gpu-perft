@@ -204,39 +204,37 @@ __global__ void __launch_bounds__(256, 2)
 }
 
 using Total = unsigned long long;
-__device__ __forceinline__ unsigned position_slot(Position p, unsigned mask) {
+__device__ __forceinline__ Total position_hash(const Position &p) {
   Bitboard h = (p.a * 0x9e3779b97f4a7c15ULL) ^ (p.b * 0xbf58476d1ce4e5b9ULL) ^
                (p.c * 0x94d049bb133111ebULL) ^ p.white ^ p.state;
-  h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  return unsigned(h ^ (h >> 32)) & mask;
+  return (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+}
+__device__ __forceinline__ unsigned position_slot(Total hash, unsigned mask) {
+  return unsigned(hash ^ (hash >> 32)) & mask;
 }
 
 // Dense immutable representatives remain live until the host drains this
 // table. Low word is the index, high word the accumulated path count.
 // A busy slot is skipped to avoid waiting on another lane of the same warp.
-__global__ void collect_leaves(const Position *input, unsigned n,
-                               Position *dense, Total *slots, unsigned mask,
-                               unsigned *used) {
-  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
-  Position p = input[i];
+__device__ __forceinline__ void collect(const Position &p, Total hash,
+                                        Position *dense, Total *slots,
+                                        unsigned mask, unsigned *used) {
   constexpr Total busy = 0xffffffffULL;
-  Total weight = Total(p.root) << 32;
-  unsigned index = position_slot(p, mask);
+  const Total weight = Total(p.root) << 32;
+  unsigned index = position_slot(hash, mask);
   for (;; index = (index + 1) & mask) {
     cuda::atomic_ref<Total, cuda::thread_scope_device> slot(slots[index]);
     Total old = slot.load(cuda::memory_order_acquire);
     if (!old &&
         slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
-      unsigned dst = atomicAdd(used, 1u);
+      const unsigned dst = atomicAdd(used, 1u);
       dense[dst] = p;
       slot.store(weight | dst, cuda::memory_order_release);
       return;
     }
     if (old == busy)
       continue;
-    Position q = dense[unsigned(old)];
+    const Position q = dense[unsigned(old)];
     if (q.a != p.a || q.b != p.b || q.c != p.c || q.white != p.white ||
         q.state != p.state)
       continue;
@@ -246,6 +244,36 @@ __global__ void collect_leaves(const Position *input, unsigned n,
         return;
     }
   }
+}
+
+// The top hash bits choose a partition. Slots use the low bits only, so every
+// partition spreads over the whole table.
+constexpr unsigned max_partitions = 64;
+
+// Expands parents straight into a shared table, keeping one partition.
+__global__ void __launch_bounds__(256, 2)
+    expand_into(const Position *input, unsigned n, Position *dense,
+                Total *slots, unsigned mask, unsigned *used, unsigned part,
+                unsigned parts) {
+  const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+  if (i >= n)
+    return;
+  extern __shared__ unsigned pool[];
+  Window moves{pool + threadIdx.x, 0};
+  const Position p = input[i];
+  unsigned count;
+  do {
+    const Board board = p.unpack<true>();
+    count = detail::generate_legal_moves<White>(board, moves);
+    const unsigned end = min(count, moves.first + 64);
+    for (unsigned j = moves.first; j < end; ++j) {
+      const Position child = p.child(moves.get(j));
+      const Total hash = position_hash(child);
+      if ((unsigned(hash >> 48) * parts) >> 16 == part)
+        collect(child, hash, dense, slots, mask, used);
+    }
+    moves.first += 64;
+  } while (moves.first < count);
 }
 
 __global__ void assign_weights(Position *dense, const Total *slots,
@@ -267,7 +295,7 @@ __global__ void group_positions(const Position *input, unsigned n, Total *table,
   if (i >= n)
     return;
   Position p = input[i];
-  unsigned slot = position_slot(p, mask);
+  unsigned slot = position_slot(position_hash(p), mask);
   Total weight = Total(p.root) << 32;
   for (;; slot = (slot + 1) & mask) {
     Total old = atomicCAS(table + slot, 0ULL, weight | i);
@@ -514,6 +542,8 @@ struct LeafTable {
   unsigned maximum;
   unsigned limit = 0;
   unsigned count = 0;
+  // Parents expanded since the last clear, scaled by the partition kept.
+  double parents = 0;
   Buffer<Position> dense{0};
   Buffer<Total> slots{0};
 
@@ -557,6 +587,7 @@ struct LeafTable {
                "clear leaf slots");
     check_cuda(cudaMemset(used, 0, sizeof(unsigned)), "clear leaf count");
     count = 0;
+    parents = 0;
   }
 };
 
@@ -623,6 +654,53 @@ struct Search {
       reserve += tables[level].limit ? 0 : capacity;
     table_at(depth)->start(parents, whole, capacity, reserve);
   }
+  // Expands parents into the shared table of this level. If their children are
+  // likely to overflow it, sweep the parents once per hash partition. Equal
+  // positions then always meet, and each is searched only once.
+  void collect_children(const Position *input, unsigned n, int depth) {
+    LeafTable *leaves = table_at(depth);
+    if (!leaves->limit)
+      start(depth, n, complete);
+    unsigned parts = 1;
+    if (const LeafTable *above = table_at(depth + 1); above && above->parents) {
+      // Successive levels grow at similar rates.
+      const double growth = above->count / above->parents;
+      const double expected = 1.1 * growth * n;
+      if (expected > leaves->limit)
+        parts = unsigned(std::min<double>(max_partitions,
+                                          expected / leaves->limit + 1));
+    }
+    const auto flush = [&] {
+      drain(depth);
+      start(depth, n, false);
+    };
+    for (unsigned part = 0; part < parts; ++part) {
+      if (parts > 1 && leaves->count)
+        flush();
+      for (unsigned done = 0; done < n;) {
+        // No chunk can overflow the table, even at maximum fanout. Chunks
+        // shrink as it fills up.
+        const unsigned room = leaves->limit - leaves->count;
+        if (room < leaves->limit / 32) {
+          complete = false;
+          flush();
+          continue;
+        }
+        const unsigned chunk =
+            std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
+        expand_into<<<(chunk + threads - 1) / threads, threads,
+                      threads * 128>>>(
+            input + done, chunk, leaves->dense.data, leaves->slots.data,
+            2 * leaves->limit - 1, leaves->used, part, parts);
+        check_cuda(cudaGetLastError(), "collect shared positions");
+        check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
+                              cudaMemcpyDeviceToHost),
+                   "read shared position count");
+        leaves->parents += double(chunk) / parts;
+        done += chunk;
+      }
+    }
+  }
   void finish_tables() {
     for (int level = table_count; level-- > 0;)
       drain(collect_depth() + level);
@@ -667,12 +745,13 @@ struct Search {
       }
       return;
     }
-    LeafTable *leaves = table_at(depth);
-    if (leaves && !leaves->limit)
-      start(depth, n, complete);
+    if (table_at(depth)) {
+      collect_children(input, n, depth);
+      return;
+    }
     // Avoid first expanding an entire oversized batch when no per-batch
     // merging is needed. The existing retry handles unusually high fanout.
-    if ((!scratch || leaves) && n > capacity / 8) {
+    if (!scratch && n > capacity / 8) {
       unsigned chunk = std::max(1u, capacity / 32);
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
@@ -683,15 +762,6 @@ struct Search {
       visit(input, n / 2, depth);
       visit(input + n / 2, n - n / 2, depth);
       return;
-    }
-    // Draining an upper table reuses the buffers below, so make room before
-    // this expansion fills them.
-    if (leaves && depth > collect_depth() &&
-        std::min<size_t>(capacity, size_t(n) * kMaxMoves) >
-            leaves->limit - leaves->count) {
-      complete = false;
-      drain(depth);
-      start(depth, n, false);
     }
     // Only this level's output is speculative. No totals are touched until
     // the entire range fits. Retry smaller ranges using the same storage.
@@ -714,21 +784,6 @@ struct Search {
       complete = false;
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
-      return;
-    }
-    if (leaves && children) {
-      // Even if all children are distinct, the load factor stays <= 1/2.
-      if (children > leaves->limit - leaves->count) {
-        drain(depth);
-        start(depth, n, false);
-      }
-      collect_leaves<<<(children + 255) / 256, 256>>>(
-          merge ? scratch : arena, children, leaves->dense.data, leaves->slots.data,
-          2 * leaves->limit - 1, leaves->used);
-      check_cuda(cudaGetLastError(), "collect shared leaves");
-      check_cuda(cudaMemcpy(&leaves->count, leaves->used, sizeof(unsigned),
-                            cudaMemcpyDeviceToHost),
-                 "read shared leaf count");
       return;
     }
     if (merge && children) {

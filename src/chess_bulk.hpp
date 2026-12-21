@@ -204,9 +204,10 @@ GPU_PERFT_HD_INLINE int count_regular(Bitboard a, Bitboard b, Bitboard c,
 
   const Bitboard open = ~them;
   const Bitboard ring = king_attacks_parallel(target_king);
+  const Bitboard ring_of_king = king_attacks_parallel(king);
   const Bitboard danger = cover_orth | cover_diag |
                           knight_attacks_parallel(knights & us) |
-                          king_attacks_parallel(king) |
+                          ring_of_king |
                           pawn_attacks_parallel(White, pawns & us);
   int pass;
   {
@@ -388,7 +389,16 @@ GPU_PERFT_HD_INLINE int count_regular(Bitboard a, Bitboard b, Bitboard c,
       !(all & 2))
     emit(Move::encode(SQ_E1, SQ_C1, QueenCastle));
 
-  Bitboard pieces = us & ~pawns & ~(knights & (ps | px));
+  // Leave out pieces that cannot move. The loop runs as long as the busiest
+  // lane needs, and in most positions several pieces are blocked.
+  const Bitboard free = ~us;
+  const Bitboard king_steps = ring_of_king & ~(us | threats);
+  Bitboard pieces =
+      (knights & us & ~(ps | px)) | (king_steps ? king : 0) |
+      (our_orth &
+       (E::back(free) | W::back(free) | N::back(free) | S::back(free))) |
+      (our_diag &
+       (NE::back(free) | SW::back(free) | NW::back(free) | SE::back(free)));
   while (pieces) {
     const Bitboard from = pieces & -pieces;
     const int square = first_square(from);
@@ -409,7 +419,7 @@ GPU_PERFT_HD_INLINE int count_regular(Bitboard a, Bitboard b, Bitboard c,
       to = knight_hops(square), bad |= keep_knight, stay |= keep_knight;
     to &= targets;
     if (from & king) {
-      to = king_attacks_parallel(king) & ~(us | threats);
+      to = king_steps;
       bad |= keep_king, stay |= keep_king;
     }
     if (from & line_h)

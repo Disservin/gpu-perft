@@ -107,11 +107,19 @@ Shared tables retain representatives across batches. The last one holds
 positions with three plies left. Sharing at two plies would cost more in table
 lookups than bulk counting saves. From depth 10 a second table, and from depth
 11 a third, merge the levels above, so repeated positions are not expanded
-again in every batch. A table drains when the next batch might not fit, and
-the tables drain from the top at the end. Each is allocated on first use and
+again in every batch. One kernel expands parents and inserts the children
+without storing boards in between. Chunks of parents shrink as a table fills
+up, so it cannot overflow. A full table drains, and the tables drain from the
+top at the end. Each is allocated on first use and
 sized from the number of parents, up to 2^27 positions (7 GiB) and subject to
 free memory. Tables live for one search. Cached NPS therefore measures all
 represented paths, including repeated positions.
+
+A level with more unique positions than its table holds is swept once per hash
+partition. Equal positions then always meet, and each is finished once. The
+growth of the level above predicts the number of partitions, up to 64. Without
+partitions startpos depth 11 finished 1.83 billion positions at ply eight, of
+which about 0.99 billion are distinct.
 
 ### Uncached totals
 
@@ -139,7 +147,7 @@ except where noted. The previous engine is commit `4624cdb`. All totals agree.
 | Startpos D9, default | 1.431 s | 0.321 s | 4.5× |
 | Kiwipete D8, default | 8.544 s | 1.306 s | 6.5× |
 | Startpos D10, default (previous: one run) | 34.606 s | 1.729 s | 20× |
-| Startpos D11, default (one run) | not measured | 27.085 s | |
+| Startpos D11, default (two runs) | not measured | 16.3 s | |
 
 Uncached startpos D9 now runs at 1,799 GN/s. The externally reported
 841 GN/s is a comparison target. Its timing boundaries have not been
@@ -164,7 +172,12 @@ through totals download. Process wall time also includes CLI startup.
 | 1. Make fewer moves irregular | Position 3 still makes 48% of its moves, mostly rook moves near the king. Recount only the king's moves when nothing else changed. | A lower irregular share in `count_regular` and faster Position 3 and Kiwipete searches. |
 | 2. Shrink the per-parent work | Bulk counting takes most of the leaf kernel and spills registers. Reorder it to keep fewer sets alive. | Fewer stack accesses in the generated code and lower traversal time. |
 | 3. Speed up the queue producer | It takes about 0.12 s of startpos D9. Its scattered 4-byte writes cost about 0.045 s. | Lower uncached time with the same totals. |
-| 4. Overflowing tables | At depth 11 the last table drains several times. Partition by hash so equal positions meet in the same pass. | Fewer positions finished at depth 11 and above. |
+| 4. Cheaper table inserts | Tables account for about a quarter of startpos D11. Each insert touches several random cache lines. | Lower traversal time at depth 10 and 11 with full position comparison kept. |
+
+Three ideas were measured and rejected. Carrying incomplete rounds of irregular
+moves into the next batch cost 3%. Coalescing the queue writes gained 3% for
+uncached startpos but lost 7% for Kiwipete, because it separates siblings.
+Smaller register limits changed nothing beyond noise.
 
 For every change, start with short count checks, then alternate baseline and
 candidate runs on the same GPU. Compare median search time, traversal time
