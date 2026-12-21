@@ -1,5 +1,7 @@
 # gpu-perft
 
+See the [architecture overview and development plan](docs/architecture.md) for the search flow, memory layout, benchmark baseline and next steps.
+
 Modern CUDA chess perft prototype with:
 
 - legal chess move generation
@@ -95,17 +97,18 @@ four timed runs per combination after one warmup each.
 
 ### Cross-batch transpositions
 
-Use `--leaf-tt` on packed, cached GPU totals to combine equivalent positions
-across expansion batches with two plies left. Each entry stores a complete
-position and a path count. Hash collisions require a full position comparison.
-A busy slot or overflowing weight can create another representative for the
-same position. All representatives contribute to the total. The table drains
-before another batch could exceed its capacity and at search completion.
+Packed, cached GPU totals from depth 8 also combine equivalent positions
+across expansion batches. Use `--leaf-tt` to force this at lower depths or
+`--no-leaf-tt` to disable it. Each entry stores a complete position and a path
+count. Hash collisions require a full position comparison. A busy slot or
+overflowing weight can create another representative for the same position.
+All representatives contribute to the total. A table drains before another
+batch could exceed its capacity and at search completion.
 
-With the default frontier, additional device memory is capped at 224 MiB
-through launch depth 7, 896 MiB at depth 8, and 7 GiB at greater depths.
-The allocation shrinks according to available memory. No results persist
-between runs. This option is experimental and disabled by default.
+Tables are allocated on first use and sized from the search. Each may take up
+to 224 MiB through depth 7, 1.75 GiB at depth 8 and 7 GiB beyond. Depth 10 uses
+two tables and greater depths use three. Allocations shrink according to
+available memory. No results persist between runs.
 
 ```bash
 python3 scripts/bench_reference.py
@@ -113,14 +116,14 @@ python3 scripts/bench_reference.py --cases start9 kiwi7 pos3 --modes off batch l
 ```
 
 The benchmark checks node totals and reports search throughput and process
-wall time. The modes select uncached traversal (`off`), per-batch merging
-(`batch`), or per-batch merging with the cross-batch table (`leaf`).
+wall time. The modes select uncached traversal (`off`), the default (`batch`),
+or cross-batch tables at any depth (`leaf`).
 
 ### Short uncached measurements
 
-The packed two-ply kernel reuses directional attack masks for pins and
-counts legal replies directly. Compare it with the original reply counter
-using the same executable and launch settings.
+The packed two-ply kernel counts replies to most moves in bulk, without making
+them. Compare it with the original reply counter using the same executable and
+launch settings.
 
 ```bash
 ./build/gpu-perft --startpos --depth 8 --no-cache --timing --classic-count
@@ -134,15 +137,14 @@ the totals download. It excludes device setup and workspace allocation.
 The usual time and NPS still cover the whole search. For a direct comparison of the two reply counters use
 `--materialize` in both runs. The classic counter uses full boards.
 
-### Uncached move queue
+### Move queue
 
-With three plies remaining, packed uncached totals normally queue a 16-bit
-parent index and a 16-bit move per child. A second kernel applies the move
-and counts the last two plies. Both kernels use the same stream and share
-a device-side length. The 64 MiB queue replaces two full board buffers
-(320 MiB at the default capacity). Cached, split and classic searches
-continue to materialize child boards. Small memory budgets fall back to
-that path automatically.
+With three plies remaining, packed totals queue an 18-bit parent index and a
+14-bit move per child. A second kernel applies the move and counts the last two
+plies. Both kernels use the same stream and share a device-side length. The
+256 MiB queue replaces two full board buffers (320 MiB at the default
+capacity). Split and classic searches continue to materialize child boards.
+Small memory budgets fall back to that path automatically.
 
 Use `--materialize` to benchmark the previous handoff while keeping the
 same reply counter. For alternating runs with count checks, use

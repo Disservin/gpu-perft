@@ -518,33 +518,37 @@ struct LeafTable {
   Buffer<Total> slots{0};
 
   static constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
-  // Leave memory for the CUDA runtime and other applications.
-  static unsigned affordable(size_t wanted) {
+  // Leave memory for the CUDA runtime and other applications. `reserve`
+  // entries stay available for tables that have not been allocated yet.
+  static unsigned affordable(size_t wanted, size_t reserve = 0,
+                             size_t reusable = 0) {
     size_t available, total;
     check_cuda(cudaMemGetInfo(&available, &total), "query leaf memory");
-    while (wanted > available / 4 * 3 / entry_bytes)
+    const size_t entries = available / 4 * 3 / entry_bytes + reusable;
+    while (wanted && wanted + reserve > entries)
       wanted /= 2;
     return unsigned(wanted);
   }
 
   // Size the table for the unique children of a complete level. If the level
   // is only a part of the search, or an earlier guess was too small, take all.
-  void start(unsigned parents, bool complete, unsigned batch) {
+  void start(unsigned parents, bool complete, unsigned batch, size_t reserve) {
     size_t wanted = std::max(batch, 1u << 20);
     while (wanted < (complete && !limit ? 16ull * parents : maximum))
       wanted *= 2;
     wanted = std::min<size_t>(wanted, maximum);
-    if (wanted > limit) {
+    const unsigned size = affordable(wanted, reserve, limit);
+    if (size > limit) {
+      if (size < batch)
+        throw std::runtime_error("insufficient memory for the leaf table");
       dense.release();
       slots.release();
-      limit = affordable(wanted);
-      if (limit < batch)
-        throw std::runtime_error("insufficient memory for the leaf table");
-      dense.allocate(limit);
-      slots.allocate(2ull * limit);
-      if (limit < wanted)
-        maximum = limit;
-    }
+      limit = 0;
+      dense.allocate(size);
+      slots.allocate(2ull * size);
+      limit = size;
+    } else if (!limit)
+      throw std::runtime_error("insufficient memory for the leaf table");
     clear();
   }
 
@@ -566,15 +570,21 @@ struct Search {
   Position *scratch;
   Total *table;
   bool packed;
-  LeafTable *leaves;
+  // Shared tables for the last merged levels, the deepest one first.
+  LeafTable *tables;
+  int table_count;
   bool fast;
   unsigned *move_queue;
   // False below a level that had to be split to fit.
   bool complete = true;
 
-  // The final expansion that produces positions for the shared table. The move
+  // The final expansion that produces positions for a shared table. The move
   // queue finishes three plies faster than a table lookup saves one.
   int collect_depth() const { return move_queue ? 4 : 3; }
+  LeafTable *table_at(int depth) const {
+    const int level = depth - collect_depth();
+    return level >= 0 && level < table_count ? tables + level : nullptr;
+  }
 
   template <bool Two, bool Split>
   void launch(const Position *input, unsigned n) {
@@ -593,17 +603,29 @@ struct Search {
     check_cuda(cudaGetLastError(), "count leaves");
   }
 
-  void drain() {
+  // Searches everything collected by the expansions at one depth.
+  void drain(int depth) {
+    LeafTable *leaves = table_at(depth);
     if (!leaves || !leaves->count)
       return;
     unsigned slots = 2 * leaves->limit;
-    assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense.data, leaves->slots.data,
-                                                 slots);
+    assign_weights<<<(slots + 255) / 256, 256>>>(leaves->dense.data,
+                                                 leaves->slots.data, slots);
     check_cuda(cudaGetLastError(), "assign leaf weights");
     if (move_queue)
-      visit(leaves->dense.data, leaves->count, 3);
+      visit(leaves->dense.data, leaves->count, depth - 1);
     else
       launch<true, false>(leaves->dense.data, leaves->count);
+  }
+  void start(int depth, unsigned parents, bool whole) {
+    size_t reserve = 0;
+    for (int level = depth - collect_depth(); level-- > 0;)
+      reserve += tables[level].limit ? 0 : capacity;
+    table_at(depth)->start(parents, whole, capacity, reserve);
+  }
+  void finish_tables() {
+    for (int level = table_count; level-- > 0;)
+      drain(collect_depth() + level);
   }
 
   void visit(const Position *input, unsigned n, int depth) {
@@ -645,11 +667,12 @@ struct Search {
       }
       return;
     }
-    if (leaves && depth == collect_depth() && !leaves->limit)
-      leaves->start(n, complete, capacity);
+    LeafTable *leaves = table_at(depth);
+    if (leaves && !leaves->limit)
+      start(depth, n, complete);
     // Avoid first expanding an entire oversized batch when no per-batch
     // merging is needed. The existing retry handles unusually high fanout.
-    if ((!scratch || (leaves && depth == collect_depth())) && n > capacity / 8) {
+    if ((!scratch || leaves) && n > capacity / 8) {
       unsigned chunk = std::max(1u, capacity / 32);
       for (unsigned start = 0; start < n; start += chunk)
         visit(input + start, std::min(chunk, n - start), depth);
@@ -660,6 +683,15 @@ struct Search {
       visit(input, n / 2, depth);
       visit(input + n / 2, n - n / 2, depth);
       return;
+    }
+    // Draining an upper table reuses the buffers below, so make room before
+    // this expansion fills them.
+    if (leaves && depth > collect_depth() &&
+        std::min<size_t>(capacity, size_t(n) * kMaxMoves) >
+            leaves->limit - leaves->count) {
+      complete = false;
+      drain(depth);
+      start(depth, n, false);
     }
     // Only this level's output is speculative. No totals are touched until
     // the entire range fits. Retry smaller ranges using the same storage.
@@ -684,11 +716,11 @@ struct Search {
         visit(input + start, std::min(chunk, n - start), depth);
       return;
     }
-    if (leaves && depth == collect_depth() && children) {
+    if (leaves && children) {
       // Even if all children are distinct, the load factor stays <= 1/2.
       if (children > leaves->limit - leaves->count) {
-        drain();
-        leaves->start(n, false, capacity);
+        drain(depth);
+        start(depth, n, false);
       }
       collect_leaves<<<(children + 255) / 256, 256>>>(
           merge ? scratch : arena, children, leaves->dense.data, leaves->slots.data,
@@ -739,7 +771,7 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                "set stack size");
   unsigned threads = std::clamp(config.threads_per_block, 32, 256) / 32 * 32;
   Buffer<Total> totals(2 * roots);
-  Buffer<unsigned> counters(3);
+  Buffer<unsigned> counters(2);
   check_cuda(cudaMemset(totals.data, 0, 2 * roots * sizeof(Total)),
              "clear totals");
   check_cuda(cudaMemset(counters.data, 0, 2 * sizeof(unsigned)),
@@ -779,7 +811,15 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
       limit = 0;
     }
   }
-  LeafTable leaves{counters.data + 2, limit};
+  // Upper levels hold far fewer positions. Merging them completely removes
+  // repeated work from every level below.
+  int levels = !limit ? 0 : queue ? std::clamp(depth - 8, 1, 3) : 1;
+  while (levels > 1 && !LeafTable::affordable(1, size_t(levels) * capacity))
+    --levels;
+  Buffer<unsigned> table_counts(std::max(levels, 1));
+  LeafTable tables[3] = {{table_counts.data, limit},
+                         {table_counts.data + 1, limit},
+                         {table_counts.data + 2, limit}};
   Search traversal{storage.data + batch,
                    capacity,
                    threads,
@@ -789,7 +829,8 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                    cache ? scratch.data : nullptr,
                    table.data,
                    config.packed,
-                   limit ? &leaves : nullptr,
+                   tables,
+                   levels,
                    config.fast_count,
                    moves.data};
   auto begin = std::chrono::steady_clock::now();
@@ -806,7 +847,7 @@ std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                "upload roots");
     traversal.visit(storage.data, n, depth);
   }
-  traversal.drain();
+  traversal.finish_tables();
   std::vector<NodeCount> result(roots);
   static_assert(sizeof(NodeCount) == 2 * sizeof(Total) &&
                 __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);

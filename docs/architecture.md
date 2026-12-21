@@ -1,0 +1,174 @@
+# GPU perft architecture and development plan
+
+This covers the single-GPU engine and the
+CPU reference path. The final section lists proposed work.
+
+## Overview
+
+Perft counts legal sequences of exactly *d* half-moves from a chess position.
+Depth zero returns one. A position with no legal moves contributes zero if
+any depth remains. Two different sequences that reach the same board both
+count, even when the engine evaluates their shared continuation only once.
+
+The CPU parses the FEN, chooses where to start GPU work and schedules batches.
+The GPU expands one ply at a time within each batch. Near the leaves, it
+counts replies directly to avoid storing the largest levels of the tree.
+The host combines the results into a total or a breakdown by root move.
+
+```mermaid
+flowchart TD
+    A[FEN or start position] --> B{Search selection}
+    B -->|CPU or shallow| C[CPU recursive perft]
+    B -->|GPU| D[Pack and upload roots]
+    D --> E[Visit a bounded batch]
+    E -->|More plies| F[Expand legal moves]
+    F --> G[Optionally merge equal children]
+    G --> E
+    E -->|Three plies, packed total| H[Queue parent indices and moves]
+    H --> I[Apply moves and count two plies]
+    E -->|Two plies, large batch| I
+    E -->|One ply| J[Count legal moves]
+    I --> K[Accumulate 128-bit totals]
+    J --> K
+    C --> L[Print nodes and timing]
+    K --> L
+```
+
+## How a search runs
+
+1. **Select the roots.** [run_perft](../src/perft.cpp) defaults to CPU
+   execution for up to four remaining plies. For deeper totals the GPU
+   starts at the root unless `--launch-depth N` leaves a prefix for the
+   CPU. The CPU stores that prefix in host memory. In split mode the CPU
+   makes each root move first and applies the fallback threshold to the
+   remaining depth.
+2. **Pack the board.** [Position](../src/gpu_perft.cu) occupies 40 bytes.
+   Three 64-bit planes encode piece types and a fourth records color.
+   Two 32-bit fields hold game state and either a path weight or a root
+   index. Packed generation mirrors ranks and swaps colors so the moving
+   side always plays as White. Castling and en passant follow the same
+   transformation. Move clocks do not affect perft.
+3. **Expand a batch.** Each GPU thread generates legal moves for a parent.
+   A warp scans its 32 move counts and reserves output space with one
+   atomic operation. Threads stage up to 64 moves each in shared memory
+   and regenerate later groups when necessary. The host reads the child
+   count for ordinary board expansion. If the output exceeds capacity,
+   it retries smaller parent ranges before adding anything to the total.
+4. **Finish near the leaves.** The ordinary path fuses the last two plies
+   for batches of at least 65,536 positions. Smaller batches expand once
+   more and count one ply. Two plies are counted mostly
+   [in bulk](#counting-two-plies-in-bulk), without making the moves.
+5. **Reduce counts.** Threads apply path weights and combine results within
+   a warp when they share a destination. Mixed split warps contribute to
+   the appropriate root totals individually. GPU totals use two 64-bit
+   words with carry and overflow detection. The host prints unsigned
+   128-bit counts.
+
+## Where the execution paths differ
+
+| Mode | Work shared across positions | Final expansion |
+| --- | --- | --- |
+| Default total | Equal children within batches, and across batches from depth 8 | Weighted move queue |
+| `--leaf-tt`, `--no-leaf-tt` | Forces sharing across batches on or off | Weighted move queue |
+| `--no-cache` | None | Move queue |
+| `--materialize` | As selected | Full child boards for comparison |
+| `--split` | Separate counts per root move | Full child boards |
+
+### Counting two plies in bulk
+
+Most moves change the opponent's reply count only through their two squares.
+[count_regular](../src/chess_bulk.hpp) computes the number of replies `N` if
+the mover passed, and a value `P` for every square in six bit planes. The
+replies to a regular move are then `N + P(from) - P(to)`, plus a constant for
+captures. Population counts sum whole destination sets at once.
+
+A move is irregular if it may affect checks, pins or the squares around the
+opposing king, if it stays on a line shared with an attacking slider, or if it
+is a promotion, castling or en passant. Those moves are made and passed to
+[count_replies](../src/chess_leaf.hpp). They are 11% of moves for startpos
+depth 9, 29% for Kiwipete depth 7 and 48% for Position 3 depth 10. Each warp
+collects them in shared memory and drains them together, so lanes with few
+moves do not idle.
+
+`count_replies` has no loop over pieces. Two sliders never reach the same
+square in one direction, so the population count of a directional fill is the
+exact number of moves. Full adders combine the sets before counting bits.
+
+### Cached totals
+
+The per-batch table groups children when at least four plies remain and the
+batch has at least 256 parents. A hash locates candidates. Equality requires
+matching piece planes, color and state. If five paths reach one position
+with 400 continuations, the representative contributes 2,000 nodes. If a
+32-bit weight would overflow, another representative can hold the remaining
+paths.
+
+Shared tables retain representatives across batches. The last one holds
+positions with three plies left. Sharing at two plies would cost more in table
+lookups than bulk counting saves. From depth 10 a second table, and from depth
+11 a third, merge the levels above, so repeated positions are not expanded
+again in every batch. A table drains when the next batch might not fit, and
+the tables drain from the top at the end. Each is allocated on first use and
+sized from the number of parents, up to 2^27 positions (7 GiB) and subject to
+free memory. Tables live for one search. Cached NPS therefore measures all
+represented paths, including repeated positions.
+
+### Uncached totals
+
+For example, startpos depth 9 normally expands six plies into batches of
+parents. With three plies left, each parent generates moves for ply seven.
+The queue stores an 18-bit parent index and a 14-bit move. The GPU reads
+the queue length, applies each move and counts plies eight and nine. No host
+read of the queue length is needed.
+
+The queue holds up to 262,144 parents × 256 moves × 4 bytes, or 256 MiB.
+It replaces two 160 MiB board buffers at the default frontier capacity.
+The engine falls back to full boards for small memory budgets, standard
+generation, or the classic reply counter.
+
+## Performance baseline
+
+Median whole-search times on the RTX 4090 from three alternating CLI runs,
+except where noted. The previous engine is commit `4624cdb`. All totals agree.
+
+| Search | Previous | Current | Speedup |
+| --- | ---: | ---: | ---: |
+| Startpos D9, uncached | 4.758 s | 1.356 s | 3.5× |
+| Kiwipete D7, uncached | 0.568 s | 0.307 s | 1.9× |
+| Position 3 D10, uncached | 2.392 s | 1.790 s | 1.3× |
+| Startpos D9, default | 1.431 s | 0.321 s | 4.5× |
+| Kiwipete D8, default | 8.544 s | 1.306 s | 6.5× |
+| Startpos D10, default (previous: one run) | 34.606 s | 1.729 s | 20× |
+| Startpos D11, default (one run) | not measured | 27.085 s | |
+
+Uncached startpos D9 now runs at 1,799 GN/s. The externally reported
+841 GN/s is a comparison target. Its timing boundaries have not been
+independently verified. Keep cached results separate from uncached results.
+About 0.16 s of every search is device setup.
+
+Reproduce the comparison from the repository root after building.
+
+```bash
+ctest --test-dir build --output-on-failure
+python3 scripts/bench_reference.py --cases start9 --modes boards off --runs 3
+```
+
+The benchmark checks each total. CLI search time includes setup and
+allocation. `--timing` separately measures traversal from root packing
+through totals download. Process wall time also includes CLI startup.
+
+## Development plan
+
+| Priority | Work | Evidence needed to keep the change |
+| --- | --- | --- |
+| 1. Make fewer moves irregular | Position 3 still makes 48% of its moves, mostly rook moves near the king. Recount only the king's moves when nothing else changed. | A lower irregular share in `count_regular` and faster Position 3 and Kiwipete searches. |
+| 2. Shrink the per-parent work | Bulk counting takes most of the leaf kernel and spills registers. Reorder it to keep fewer sets alive. | Fewer stack accesses in the generated code and lower traversal time. |
+| 3. Speed up the queue producer | It takes about 0.12 s of startpos D9. Its scattered 4-byte writes cost about 0.045 s. | Lower uncached time with the same totals. |
+| 4. Overflowing tables | At depth 11 the last table drains several times. Partition by hash so equal positions meet in the same pass. | Fewer positions finished at depth 11 and above. |
+
+For every change, start with short count checks, then alternate baseline and
+candidate runs on the same GPU. Compare median search time, traversal time
+and memory use. If totals differ, isolate the first divergent root with
+`--split` and compare against the [independent reference](../perft/perft.cpp)
+before interpreting timing results. Retain the previous path until the new
+one passes correctness and performance checks.
