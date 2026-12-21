@@ -79,10 +79,12 @@ if(BUILD_TESTING)
     ${kiwipete} --depth 6 --leaf-tt)
   add_perft_test(gpu_pos3_uncached 860322602309
     ${position3} --depth 10 --no-cache)
-  add_perft_test(raw_start_fast ${start7} --startpos --depth 7 --no-cache)
+  add_perft_test(raw_start_queue_batches ${start8}
+    --startpos --depth 8 --no-cache)
+  add_perft_test(raw_start_packed ${start7} --startpos --depth 7 --no-cache)
   add_perft_test(raw_start_classic ${start7}
     --startpos --depth 7 --no-cache --classic-count)
-  add_perft_test(raw_kiwi_fast ${kiwipete6} ${kiwipete} --depth 6 --no-cache)
+  add_perft_test(raw_kiwi_packed ${kiwipete6} ${kiwipete} --depth 6 --no-cache)
   add_perft_test(raw_kiwi_classic ${kiwipete6}
     ${kiwipete} --depth 6 --no-cache --classic-count)
   # Exceeds one batch of the shared table and uses large path weights.

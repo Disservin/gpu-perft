@@ -175,7 +175,8 @@ ctest --test-dir build -R '^raw_' --output-on-failure
 
 Both searches should return 84,998,978,956. The optional traversal timer
 includes root packing, transfers, host scheduling, and kernels through
-the totals download. It excludes device setup and workspace allocation.
+the totals download, as well as loading the kernels on first use. It excludes
+device setup and workspace allocation.
 The usual time and NPS still cover the whole search. For a direct comparison of the two reply counters use
 `--materialize` in both runs. The classic counter uses full boards.
 
@@ -200,8 +201,8 @@ python3 scripts/bench_reference.py --cases start9 --modes boards off --runs 3
 The early design of this project was based on
 [perft_gpu_2026](https://github.com/ankan-ban/perft_gpu_2026) by Ankan Banerjee,
 in particular the host-driven breadth-first search and the fused kernel for the
-last two plies. The bitboard move generation in `src/chess_movegen_*.hpp` is
-still partly adapted from it. It is available under the
+last two plies. The bitboard move generation in `src/chess_movegen.hpp` and
+`src/chess_attacks.hpp` is still partly adapted from it. It is available under the
 [MIT License](licenses/perft_gpu_2026.txt).
 
 ## License

@@ -34,6 +34,19 @@ flowchart TD
     K --> L
 ```
 
+## Source layout
+
+| Files in `src` | Contents |
+| --- | --- |
+| `main.cpp`, `perft.cpp`, `chess.cpp` | Command line, choice of CPU or GPU, FEN |
+| `chess_attacks.hpp`, `chess_movegen.hpp` | Attack sets, pins and checks, legal moves |
+| `chess_position.hpp` | The packed 40-byte board |
+| `chess_leaf.hpp`, `chess_bulk.hpp` | Counting one and two plies without a move list |
+| `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
+| `gpu_perft.cu` | Memory, scheduling and several GPUs |
+
+All `chess_*` headers run on both the CPU and the GPU.
+
 ## How a search runs
 
 1. **Select the roots.** [run_perft](../src/perft.cpp) defaults to CPU
@@ -42,7 +55,7 @@ flowchart TD
    CPU. The CPU stores that prefix in host memory. In split mode the CPU
    makes each root move first and applies the fallback threshold to the
    remaining depth.
-2. **Pack the board.** [Position](../src/gpu_perft.cu) occupies 40 bytes.
+2. **Pack the board.** [Position](../src/chess_position.hpp) occupies 40 bytes.
    Three 64-bit planes encode piece types and a fourth records color.
    Two 32-bit fields hold game state and either a path weight or a root
    index. Packed generation mirrors ranks and swaps colors so the moving
