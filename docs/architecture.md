@@ -208,7 +208,7 @@ swept once per hash range if it does not fit.
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |
 | D12 | 27 | 147 s | 9.75 billion | 9.18 billion |
-| D13, with an earlier 24-bit key | 189 | 1,510 s | 93.5 billion | 85.4 billion |
+| D13 | 249 | 1,484 s | 92.9 billion | 85.4 billion |
 
 An earlier plan with a 24-bit key had 14,331 parts at depth 15. The first 20 predicted
 39 hours, but 22% of the positions were in larger parts that this sample missed.

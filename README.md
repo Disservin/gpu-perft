@@ -25,7 +25,7 @@ TT includes repeated positions that were searched only once.
 | Startpos | 10 | 69,352,859,712,417 | 1.74 s | 39.9 tnps | 35.0 s | 1.98 tnps | 20× |
 | Startpos | 11 | 2,097,651,003,696,806 | 15.8 s | 133 tnps | – | – | – |
 | Startpos | 12 | 62,854,969,236,701,747 | 169 s | 372 tnps | – | – | – |
-| Startpos | 13 | 1,981,066,775,000,396,239 | 25 min | 1312 tnps | – | – | – |
+| Startpos | 13 | 1,981,066,775,000,396,239 | 25 min | 1335 tnps | – | – | – |
 | Kiwipete | 7 | 374,190,009,323 | 0.216 s | 1.73 tnps | 0.307 s | 1.22 tnps | 1.4× |
 | Kiwipete | 8 | 15,493,944,087,984 | 1.25 s | 12.4 tnps | – | – | – |
 | Position 3 | 10 | 860,322,602,309 | 0.261 s | 3.30 tnps | 1.80 s | 479 bnps | 6.9× |
