@@ -95,7 +95,7 @@ Long searches can report the running count to stderr every five seconds:
 ./build/gpu-perft --startpos --depth 13 --progress
 ```
 
-Startpos depths 9 to 13 also show a percentage and a rough time left, based on
+Startpos depths 9 to 15 also show a percentage and a rough time left, based on
 the known totals. The result never depends on them.
 
 Run the GPU regression tests for totals and split mode with
