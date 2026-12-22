@@ -325,7 +325,7 @@ struct Workspace {
   }
 
   void plan_tables(int depth, bool required) {
-    const unsigned wanted = 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 28);
+    const unsigned wanted = 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 27);
     const unsigned maximum =
         SharedTable::affordable(std::max(capacity, wanted), share.per_device);
     if (maximum < capacity) {
