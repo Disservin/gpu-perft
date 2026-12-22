@@ -19,6 +19,10 @@ struct GpuConfig {
   bool materialize = false;
   bool timing = false;
   bool large_frontier = false;
+  // Print the running count to stderr every few seconds.
+  bool progress = false;
+  // Known total used only to report percentages, 0 if unknown.
+  double expected_nodes = 0;
   LeafTables leaf_tables = LeafTables::Auto;
   int threads_per_block = 128;
   int stack_size_bytes = 0;

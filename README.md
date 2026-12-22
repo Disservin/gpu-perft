@@ -89,6 +89,15 @@ on the GPU use only the first device of the list. Repeating a number, as in
 `0,0`, starts several workers on one device. That is slower and only useful for
 testing. With `--timing` every worker prints its own traversal time.
 
+Long searches can report the running count to stderr every five seconds:
+
+```bash
+./build/gpu-perft --startpos --depth 13 --progress
+```
+
+Startpos depths 9 to 13 also show a percentage and a rough time left, based on
+the known totals. The result never depends on them.
+
 Run the GPU regression tests for totals and split mode with
 
 ```bash

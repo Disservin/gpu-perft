@@ -7,7 +7,9 @@
 #include <bit>
 #include <chrono>
 #include <exception>
+#include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -208,6 +210,56 @@ struct SharedTable {
   }
 };
 
+// Prints how much all workers have counted so far. Doubles are precise enough
+// here and the final result does not depend on them.
+class Progress {
+public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::seconds kInterval{5};
+
+  Progress(size_t workers, double expected)
+      : expected(expected), counted(workers) {}
+
+  void report(size_t worker, double nodes) {
+    const std::lock_guard lock(mutex);
+    counted[worker] = nodes;
+    const auto now = Clock::now();
+    if (now < next)
+      return;
+    next = now + kInterval;
+    const double total = std::accumulate(counted.begin(), counted.end(), 0.0);
+    const double elapsed = std::chrono::duration<double>(now - begin).count();
+    std::ostringstream line;
+    line << "progress: " << std::fixed << std::setprecision(1);
+    if (expected > 0)
+      line << 100 * total / expected << "%, ";
+    line << std::scientific << std::setprecision(3) << total
+         << " nodes, elapsed " << clock_time(elapsed);
+    if (expected > total && total > 0)
+      line << ", eta " << clock_time(elapsed * (expected / total - 1));
+    line << "\n";
+    std::cerr << line.str();
+  }
+
+private:
+  static std::string clock_time(double seconds) {
+    // An early estimate can be absurdly large.
+    const auto s = static_cast<long long>(std::min(seconds, 1e15));
+    std::ostringstream out;
+    out << std::setfill('0');
+    if (s >= 3600)
+      out << s / 3600 << ':' << std::setw(2);
+    out << s / 60 % 60 << ':' << std::setw(2) << s % 60;
+    return out.str();
+  }
+
+  double expected;
+  std::vector<double> counted;
+  std::mutex mutex;
+  Clock::time_point begin = Clock::now();
+  Clock::time_point next = begin + kInterval;
+};
+
 // Memory and settings of one worker.
 struct Workspace {
   bool split, packed, fast_count, cache, queue;
@@ -228,6 +280,11 @@ struct Workspace {
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
+
+  Progress *progress = nullptr; // shared by all workers, null if disabled
+  size_t worker = 0;
+  Progress::Clock::time_point next_report =
+      Progress::Clock::now() + Progress::kInterval;
 
   Workspace(size_t boards, int depth, const GpuConfig &config, bool split,
             const Share &share)
@@ -298,6 +355,23 @@ struct Search {
 
   explicit Search(Workspace &ws)
       : ws(ws), arena(ws.storage.data + ws.batch), share_depth(ws.share.depth) {
+  }
+
+  // Called between kernels. Only reads the clock unless a report is due, since
+  // reading the totals waits for all queued kernels.
+  void poll_progress() {
+    if (!ws.progress)
+      return;
+    const auto now = Progress::Clock::now();
+    if (now < ws.next_report)
+      return;
+    std::vector<Total> words(ws.totals.size);
+    download(words.data(), ws.totals.data, words.size(), "read progress");
+    double nodes = 0;
+    for (size_t i = 0; i < words.size(); i += 2)
+      nodes += double(words[i]) + 0x1p64 * double(words[i + 1]);
+    ws.progress->report(ws.worker, nodes);
+    ws.next_report = now + Progress::kInterval;
   }
 
   void visit(const Position *input, unsigned n, int depth) {
@@ -423,6 +497,7 @@ private:
              ws.threads * shared_bytes>>>(input, n, ws.totals.data,
                                           ws.overflow);
     check_launch("count leaves");
+    poll_progress();
   }
 
   // Counts three plies through the move queue, which fits every legal child
@@ -446,6 +521,7 @@ private:
                      ws.threads * WarpQueue::bytes_per_thread()>>>(
           input + start, ws.moves.data, ws.size, ws.totals.data, ws.overflow);
       check_launch("count queued moves");
+      poll_progress();
     }
   }
 
@@ -555,6 +631,7 @@ private:
         shared.count = read(shared.used.data, "read shared position count");
         shared.parents += chunk * kept / parts;
         done += chunk;
+        poll_progress();
       }
     }
   }
@@ -564,13 +641,17 @@ private:
 // and a single one otherwise.
 std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                               const GpuConfig &config, bool split,
-                              const Share &share = {}) {
+                              const Share &share = {},
+                              Progress *progress = nullptr,
+                              size_t worker = 0) {
   if (split && boards.size() > 0xffffffffu)
     throw std::overflow_error("too many roots");
   if (config.stack_size_bytes > 0)
     check_cuda(cudaDeviceSetLimit(cudaLimitStackSize, config.stack_size_bytes),
                "set stack size");
   Workspace ws(boards.size(), depth, config, split, share);
+  ws.progress = progress;
+  ws.worker = worker;
   Search traversal(ws);
 
   const auto begin = std::chrono::steady_clock::now();
@@ -618,11 +699,14 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     return std::vector<NodeCount>(split ? boards.size() : 1,
                                   split ? 1 : boards.size());
   const auto &devices = config.devices;
+  Progress progress(std::max<size_t>(devices.size(), 1),
+                    config.expected_nodes);
+  Progress *const reporter = config.progress ? &progress : nullptr;
   // Searches this shallow finish before a second device has started.
   if (devices.size() < 2 || depth < 4) {
     check_cuda(cudaSetDevice(devices.empty() ? 0 : devices[0]),
                "select device");
-    return search(boards, depth, config, split);
+    return search(boards, depth, config, split, {}, reporter);
   }
   if (!config.packed)
     throw std::invalid_argument("several GPUs require packed positions");
@@ -650,7 +734,7 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     workers.emplace_back([&, i, share] {
       try {
         check_cuda(cudaSetDevice(devices[i]), "select device");
-        results[i] = search(boards, depth, config, split, share);
+        results[i] = search(boards, depth, config, split, share, reporter, i);
       } catch (...) {
         errors[i] = std::current_exception();
       }
