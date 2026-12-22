@@ -10,6 +10,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -1085,7 +1086,10 @@ PartsResult search_parts(const std::vector<Board> &boards, int depth,
       config.devices.empty() ? std::vector<int>{0} : config.devices;
   Progress progress(devices.size(), config.expected_nodes,
                     double(checkpoint.total()), result.earlier_seconds);
-  std::mutex saving;
+  std::mutex saving, setup;
+  std::map<int, unsigned> waiting;
+  for (const int device : devices)
+    ++waiting[device];
   std::atomic<size_t> next = 0;
   std::atomic<bool> failed = false;
   std::vector<std::exception_ptr> errors(devices.size());
@@ -1095,9 +1099,13 @@ PartsResult search_parts(const std::vector<Board> &boards, int depth,
       try {
         check_cuda(cudaSetDevice(devices[i]), "select device");
         Share own = share;
-        own.per_device = std::count(devices.begin(), devices.end(), devices[i]);
+        // Workers start in turn. Each divides the free memory between itself
+        // and those on the same device that have not started.
+        std::unique_lock starting(setup);
+        own.per_device = waiting[devices[i]]--;
         Worker worker(boards.size(), depth, config, false, own, planned,
                       config.progress ? &progress : nullptr, i);
+        starting.unlock();
         for (size_t item; !failed && (item = next++) < missing.size();) {
           const unsigned part = missing[item];
           if (planned)

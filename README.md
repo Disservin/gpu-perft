@@ -25,6 +25,7 @@ TT includes repeated positions that were searched only once.
 | Startpos | 10 | 69,352,859,712,417 | 1.74 s | 39.9 tnps | 35.0 s | 1.98 tnps | 20× |
 | Startpos | 11 | 2,097,651,003,696,806 | 15.8 s | 133 tnps | – | – | – |
 | Startpos | 12 | 62,854,969,236,701,747 | 169 s | 372 tnps | – | – | – |
+| Startpos | 13 | 1,981,066,775,000,396,239 | 25 min | 1312 tnps | – | – | – |
 | Kiwipete | 7 | 374,190,009,323 | 0.216 s | 1.73 tnps | 0.307 s | 1.22 tnps | 1.4× |
 | Kiwipete | 8 | 15,493,944,087,984 | 1.25 s | 12.4 tnps | – | – | – |
 | Position 3 | 10 | 860,322,602,309 | 0.261 s | 3.30 tnps | 1.80 s | 479 bnps | 6.9× |
@@ -110,10 +111,28 @@ ones. Stopping loses only the parts in progress. Several GPUs each take the next
 missing part, and the list of GPUs may change between runs. A file that is damaged
 or belongs to another search is refused.
 
-Parts repeat some work, so this is slower than a plain search. The number of
-parts is 4 below depth 12 and doubles with every ply from there.
-`--checkpoint-parts <n>` sets another number for a new file. More parts lose less
-when stopped but repeat more. Checkpoints work for packed totals only.
+From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
+they repeat little work. Startpos has 189 parts at depth 13, 1,710 at depth 14 and
+14,331 at depth 15, mostly of a few seconds each. Depth 15 should take about 39
+hours on an RTX 4090. This is an estimate from only 20 parts, and neither depth 14
+nor 15 has been run completely. Searches without a checkpoint are planned from
+depth 13, or from depth 8 with `--plan`.
+
+`--checkpoint-parts <n>` divides by position hash into n parts instead, which
+repeats much more in deep searches. It also continues files of depth 12 and up
+from before parts were planned. Checkpoints work for packed totals only.
+
+Several machines can share a search without a connection between them. Give each
+its own parts and file, then combine the files:
+
+```bash
+./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --part-range 0-7164
+./build/gpu-perft --startpos --depth 15 --checkpoint b.txt --part-range 7165-14330
+./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --import b.txt
+```
+
+The last command also searches any parts that are still missing. Files made with a
+different plan are refused.
 
 Run the GPU regression tests for totals and split mode with
 

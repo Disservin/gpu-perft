@@ -138,7 +138,7 @@ if(BUILD_TESTING)
   add_perft_test(plan_position3 14621463323674 ${position3} --depth 11 --plan)
   # So little memory for each worker that overlapping tables overflow.
   add_perft_test(plan_overflow ${start11} ${planned}
-    --gpus 0,0,0,0,0,0,0,0 --timing)
+    --gpus 0,0,0,0 --timing)
 
   # Several workers on one device take the same path as several devices.
   set(workers --startpos --gpus 0,0,0)

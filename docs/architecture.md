@@ -43,6 +43,7 @@ flowchart TD
 | `chess_position.hpp` | The packed 40-byte board |
 | `chess_leaf.hpp`, `chess_bulk.hpp` | Counting one and two plies without a move list |
 | `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
+| `side_key.hpp`, `parts.cpp` | Planning the parts of deep searches |
 | `checkpoint.cpp` | Finished parts of long searches |
 | `gpu_perft.cu` | Memory, scheduling and several GPUs |
 
@@ -175,10 +176,43 @@ estimate excludes CUDA startup and contention on the host.
 | Startpos D10, default | 1.47 s | 0.85 s | 0.46 s |
 | Startpos D11, default | 15.5 s | 7.9 s | 4.3 s |
 
+### Planned parts
+
+From depth 14 the highest shared table overflows. It then drains in arbitrary
+order, and every level below searches repeated positions again. Planned searches
+avoid this by giving each position with four plies left to one part, chosen by the
+position itself. Equal positions there always meet, so the expensive levels below
+repeat little. The cheaper levels above are repeated by several parts.
+
+The choice uses a 24-bit [key](../src/side_key.hpp) of the side that has just
+moved: its pieces on the back rank and its pawns on the second and third. A part is
+a set of keys that agree in some bits. One move changes few bits, so the GPU can
+work out which earlier keys may still lead to a part and drop all other positions.
+A position is also dropped if it needs a capture or move that it does not allow.
+These tests may keep useless positions but must never drop a useful one, which
+`side_key_test` checks on random games.
+
+[plan_parts](../src/parts.cpp) lists what each side can reach by moving alone.
+The number of positions is close to the product of both, which predicts the size of
+a part. It splits parts until they should fit into 24 GB. The plan does not depend
+on the device, so machines can share it. Its fingerprint is saved in checkpoints.
+
+Levels finish from the top down, so tables take over the memory of finished ones.
+The tables with four and six plies left must not overflow then. A part where they
+do is searched again with separate tables. The level with five plies left is
+swept once per hash range if it does not fit.
+
+| Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
+| --- | ---: | ---: | ---: | ---: |
+| D12 | 27 | 149 s | 10.1 billion | 9.18 billion |
+| D13 | 189 | 1,510 s | 93.5 billion | 85.4 billion |
+| D15, estimated from 20 parts | 14,331 | 39 h | | |
+
 ### Checkpoints
 
-`--checkpoint` divides a search by position hash at the same ply as several GPUs
-do, but into parts that run one after another. Tables are drained at the end of
+Checkpoints from depth 12 save planned parts. Below that, or with
+`--checkpoint-parts`, `--checkpoint` divides a search by position hash at the same
+ply as several GPUs do, but into parts that run one after another. Tables are drained at the end of
 each part, so its count is final and only that number has to be saved. The file
 is replaced atomically and ends with a checksum. Its version must change whenever
 a hash that divides positions changes, since old parts would no longer fit.
