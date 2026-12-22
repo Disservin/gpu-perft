@@ -40,6 +40,13 @@ short ones.
 - Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`
 - Position 3: `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1`
 
+Single runs on NVIDIA GH200 120GB (sm_90) with the default mode:
+
+| Position | Depth | GPUs | Nodes | With TT | Speed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Startpos | 10 | 1 | 69,352,859,712,417 | 2.58 s | 26.9 tnps |
+| Startpos | 12 | 4 | 62,854,969,236,701,747 | 79.7 s | 789 tnps |
+
 ## Build
 
 ```bash
