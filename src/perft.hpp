@@ -35,7 +35,7 @@ struct GpuConfig {
   // Known total used only to report percentages, 0 if unknown.
   double expected_nodes = 0;
   LeafTables leaf_tables = LeafTables::Auto;
-  int threads_per_block = 128;
+  int threads_per_block = 0; // 0 selects it from the GPU architecture
   int stack_size_bytes = 0;
   // CUDA device indices, empty for the first device. A repeated index starts
   // several workers on that device, which is useful for testing.

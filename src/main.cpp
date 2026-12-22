@@ -33,7 +33,7 @@ Options:
   --packed, --no-packed      Select the move generator
   --classic-count            Make every move of the last two plies
   --materialize              Store boards instead of queueing moves
-  --threads <n>              CUDA block size, 128 by default
+  --threads <n>              CUDA block size, 0 selects it by GPU (default)
   --stack-size <bytes>       CUDA stack size
   --checkpoint <file>        Save finished parts and continue from them
   --checkpoint-parts <n>     Divide by hash into n parts instead of planning

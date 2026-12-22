@@ -68,6 +68,20 @@ size_t free_memory() {
   return available;
 }
 
+// Threads per block on the current device, in whole warps. Larger blocks pay off
+// from Hopper on, where three of them fit into the shared memory of an SM.
+int block_size(int requested) {
+  if (requested == 0) {
+    int device, major;
+    check_cuda(cudaGetDevice(&device), "query device");
+    check_cuda(cudaDeviceGetAttribute(
+                   &major, cudaDevAttrComputeCapabilityMajor, device),
+               "query device architecture");
+    requested = major >= 9 ? 256 : 128;
+  }
+  return std::clamp(requested, 32, 256) / 32 * 32;
+}
+
 template <class T> struct Buffer {
   T *data = nullptr;
   size_t size = 0;
@@ -312,7 +326,7 @@ struct Workspace {
       : split(split), packed(config.packed), fast_count(config.fast_count),
         cache(config.cache && !split && depth >= 3), share(share),
         planned(planned),
-        threads(std::clamp(config.threads_per_block, 32, 256) / 32 * 32),
+        threads(block_size(config.threads_per_block)),
         totals(2 * (split ? boards : 1)) {
     clear(totals.data, totals.size, "clear totals");
     clear(counters.data, counters.size, "clear counters");

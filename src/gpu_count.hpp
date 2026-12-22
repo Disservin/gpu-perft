@@ -7,6 +7,16 @@
 
 namespace gpu_perft {
 
+// A third block of these kernels can be resident on architectures with enough
+// shared memory for its queues. Blocks of 256 threads stage 43 KiB, so three
+// fit into Hopper's 228 KiB per SM but not Ada's 100 KiB. The higher occupancy
+// outweighs the extra spills from limiting registers to 85 per thread there.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define GPU_PERFT_COUNT_MIN_BLOCKS 3
+#else
+#define GPU_PERFT_COUNT_MIN_BLOCKS 2
+#endif
+
 __device__ __forceinline__ void add_total(Total *totals, unsigned root,
                                           Total sum, unsigned *overflow) {
   // Only a carry out of the low word requires a second atomic operation.
@@ -102,7 +112,7 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
 // Counts two plies below each move in a queue filled by expand(). Weighted
 // batches multiply each count by the paths reaching its parent.
 template <bool Weighted>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
     finish_moves(const Position *parents, const unsigned *moves,
                  const unsigned *length, Total *totals, unsigned *overflow) {
   const unsigned n = *length, lane = lane_index();
@@ -158,7 +168,7 @@ __device__ __forceinline__ unsigned count_leaves(const Position &p) {
 // Counts one or two plies. Split searches add to the total of each root move,
 // others multiply by the number of paths.
 template <LeafCounter Counter, int Plies, bool Split>
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
     finish(const Position *input, unsigned n, Total *totals,
            unsigned *overflow) {
   const unsigned i = global_index();

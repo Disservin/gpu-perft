@@ -162,7 +162,8 @@ The CPU handles up to four remaining plies by default. Use
 `--cpu-fallback-depth 0` to exercise CUDA on shallow searches.
 For totals, `--launch-depth N` explicitly builds a CPU prefix leaving N
 plies for CUDA. The prefix must fit in host memory. CUDA block sizes
-default to 128 and are rounded down to whole warps within 32–256.
+default to 256 from Hopper (sm_90) on and to 128 on older architectures.
+`--threads N` overrides this, rounded down to whole warps within 32–256.
 Counts use unsigned 128-bit integers on little-endian hosts with __int128 support.
 
 Total searches enable per-level transposition merging by default. Within
