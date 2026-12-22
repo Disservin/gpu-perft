@@ -98,6 +98,23 @@ Long searches can report the running count to stderr every five seconds:
 Startpos depths 9 to 15 also show a percentage and a rough time left, based on
 the known totals. The result never depends on them.
 
+Very long searches can be interrupted and continued:
+
+```bash
+./build/gpu-perft --startpos --depth 14 --progress --checkpoint start14.txt
+```
+
+The search is divided into parts that count separate paths. The file keeps the
+count of every finished part, and the same command continues with the missing
+ones. Stopping loses only the parts in progress. Several GPUs each take the next
+missing part, and the list of GPUs may change between runs. A file that is damaged
+or belongs to another search is refused.
+
+Parts repeat some work, so this is slower than a plain search. The number of
+parts is 4 below depth 12 and doubles with every ply from there.
+`--checkpoint-parts <n>` sets another number for a new file. More parts lose less
+when stopped but repeat more. Checkpoints work for packed totals only.
+
 Run the GPU regression tests for totals and split mode with
 
 ```bash

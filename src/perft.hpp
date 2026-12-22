@@ -19,6 +19,11 @@ struct GpuConfig {
   bool materialize = false;
   bool timing = false;
   bool large_frontier = false;
+  // File that keeps the finished parts of a total, empty for none. An existing
+  // one is continued.
+  std::string checkpoint;
+  int checkpoint_parts = 0; // 0 chooses by depth
+  std::string position;     // written to the checkpoint to recognize the search
   // Print the running count to stderr every few seconds.
   bool progress = false;
   // Known total used only to report percentages, 0 if unknown.
@@ -50,6 +55,8 @@ struct PerftResult {
   // Plies searched by each side of a total. Zero if the GPU was not used.
   int gpu_launch_depth = 0;
   int cpu_prefix_depth = 0;
+  // Time spent by earlier runs that a checkpoint continued.
+  double earlier_seconds = 0;
 };
 
 struct DeviceInfo {
@@ -64,6 +71,7 @@ struct DeviceInfo {
 PerftResult run_perft(const Board &board, int depth, const PerftConfig &config);
 NodeCount perft_cpu(const Board &board, int depth);
 
+std::string decimal(NodeCount n);
 // Adds without wrapping around, throwing std::overflow_error instead.
 void add_nodes(NodeCount &total, NodeCount nodes);
 
@@ -74,5 +82,10 @@ std::vector<NodeCount> gpu_perft_split(const std::vector<Board> &boards,
 // The sum over all boards.
 NodeCount gpu_perft_total(const std::vector<Board> &boards, int depth,
                           const GpuConfig &config);
+// The same, divided into parts that are saved to config.checkpoint. Sets the
+// time that earlier runs took.
+NodeCount gpu_perft_checkpointed(const std::vector<Board> &boards, int depth,
+                                 const GpuConfig &config,
+                                 double &earlier_seconds);
 
 } // namespace gpu_perft

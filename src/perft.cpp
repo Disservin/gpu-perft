@@ -30,6 +30,8 @@ PerftResult run_total(const Board &board, int depth,
                       const PerftConfig &config) {
   PerftResult result;
   if (!config.use_gpu || depth <= config.cpu_fallback_depth) {
+    if (!config.gpu.checkpoint.empty())
+      throw std::invalid_argument("--checkpoint requires a deeper GPU search");
     result.nodes = perft_cpu(board, depth);
     return result;
   }
@@ -38,7 +40,11 @@ PerftResult run_total(const Board &board, int depth,
   result.cpu_prefix_depth = depth - result.gpu_launch_depth;
   std::vector<Board> frontier;
   build_frontier(board, result.cpu_prefix_depth, frontier);
-  result.nodes = gpu_perft_total(frontier, result.gpu_launch_depth, config.gpu);
+  result.nodes =
+      config.gpu.checkpoint.empty()
+          ? gpu_perft_total(frontier, result.gpu_launch_depth, config.gpu)
+          : gpu_perft_checkpointed(frontier, result.gpu_launch_depth,
+                                   config.gpu, result.earlier_seconds);
   return result;
 }
 
@@ -67,12 +73,6 @@ PerftResult run_split(const Board &board, int depth,
 }
 
 } // namespace
-
-void add_nodes(NodeCount &total, NodeCount nodes) {
-  if (nodes > ~NodeCount(0) - total)
-    throw std::overflow_error("perft exceeds 128 bits");
-  total += nodes;
-}
 
 NodeCount perft_cpu(const Board &board, int depth) {
   if (depth == 0)

@@ -35,6 +35,8 @@ Options:
   --materialize              Store boards instead of queueing moves
   --threads <n>              CUDA block size, 128 by default
   --stack-size <bytes>       CUDA stack size
+  --checkpoint <file>        Save finished parts and continue from them
+  --checkpoint-parts <n>     Number of parts, chosen by depth by default
   --progress                 Print the running count every 5 seconds
   --timing                   Print the traversal time
   --help                     Print this text
@@ -85,6 +87,7 @@ Options parse_options(int argc, char **argv) {
   const std::map<std::string, std::string *> strings = {
       {"--fen", &options.fen},
       {"--gpus", &options.gpus},
+      {"--checkpoint", &gpu.checkpoint},
   };
   const std::map<std::string, int *> numbers = {
       {"--depth", &options.depth},
@@ -92,6 +95,7 @@ Options parse_options(int argc, char **argv) {
       {"--launch-depth", &config.launch_depth},
       {"--threads", &gpu.threads_per_block},
       {"--stack-size", &gpu.stack_size_bytes},
+      {"--checkpoint-parts", &gpu.checkpoint_parts},
   };
 
   for (int i = 1; i < argc && !options.help; ++i) {
@@ -183,16 +187,6 @@ void prepare_devices(const std::string &gpus, GpuConfig &config) {
   }
 }
 
-std::string decimal(NodeCount n) {
-  std::string digits;
-  do {
-    digits += char('0' + int(n % 10));
-    n /= 10;
-  } while (n);
-  std::reverse(digits.begin(), digits.end());
-  return digits;
-}
-
 std::string format_rate(double nps) {
   std::ostringstream out;
   out << std::fixed << std::setprecision(3);
@@ -221,7 +215,10 @@ void print_result(const PerftResult &result, const PerftConfig &config,
   const double nps = seconds > 0 ? double(result.nodes) / seconds : 0;
   std::cout << "nodes: " << decimal(result.nodes) << "\n"
             << "time: " << std::fixed << std::setprecision(3) << seconds
-            << " s\n"
+            << " s";
+  if (result.earlier_seconds > 0)
+    std::cout << " (" << result.earlier_seconds << " s in earlier runs)";
+  std::cout << "\n"
             << "nps: " << format_rate(nps) << "\n";
 }
 
@@ -236,6 +233,15 @@ void run(int argc, char **argv) {
       (!config.use_gpu || config.split || !config.gpu.cache ||
        !config.gpu.packed))
     throw std::invalid_argument("--leaf-tt requires packed, cached GPU totals");
+  if (!config.gpu.checkpoint.empty() &&
+      (!config.use_gpu || config.split || !config.gpu.packed ||
+       config.launch_depth > 0))
+    throw std::invalid_argument(
+        "--checkpoint requires packed GPU totals without --launch-depth");
+  if (config.gpu.checkpoint_parts < 0 ||
+      (config.gpu.checkpoint_parts && config.gpu.checkpoint.empty()))
+    throw std::invalid_argument(
+        "--checkpoint-parts expects a positive number and --checkpoint");
   if (!config.use_gpu && !options.gpus.empty())
     throw std::invalid_argument("--gpus cannot be combined with --cpu");
 
@@ -246,13 +252,22 @@ void run(int argc, char **argv) {
   if (config.use_gpu)
     prepare_devices(options.gpus, config.gpu);
 
+  // Move clocks do not affect the count.
+  std::istringstream fields(options.fen);
+  for (std::string field; fields >> field;) {
+    if (std::count(config.gpu.position.begin(), config.gpu.position.end(),
+                   ' ') == 3)
+      break;
+    config.gpu.position += (config.gpu.position.empty() ? "" : " ") + field;
+  }
+
   config.gpu.expected_nodes = known_nodes(options.fen, options.depth);
 
   const auto start = std::chrono::steady_clock::now();
   const PerftResult result = run_perft(board, options.depth, config);
   const std::chrono::duration<double> elapsed =
       std::chrono::steady_clock::now() - start;
-  print_result(result, config, elapsed.count());
+  print_result(result, config, elapsed.count() + result.earlier_seconds);
 }
 
 } // namespace

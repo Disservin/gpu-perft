@@ -17,6 +17,8 @@ add_executable(gpu-perft
   src/main.cpp
   src/chess.cpp
   src/perft.cpp
+  src/checkpoint.cpp
+  src/node_count.cpp
   src/gpu_perft.cu
 )
 
@@ -37,6 +39,12 @@ if(BUILD_TESTING)
   target_include_directories(bulk-test PRIVATE src)
   target_compile_options(bulk-test PRIVATE -O2)
   add_test(NAME cpu_bulk_counters COMMAND bulk-test 1000)
+
+  add_executable(checkpoint-test
+    tests/checkpoint_test.cpp src/checkpoint.cpp src/node_count.cpp)
+  target_include_directories(checkpoint-test PRIVATE src)
+  add_test(NAME cpu_checkpoint_file
+    COMMAND checkpoint-test ${CMAKE_CURRENT_BINARY_DIR}/unit.checkpoint)
 
   # Runs gpu-perft with the remaining arguments and checks the node count.
   function(add_perft_test name nodes)
@@ -89,6 +97,19 @@ if(BUILD_TESTING)
     ${kiwipete} --depth 6 --no-cache --classic-count)
   # Exceeds one batch of the shared table and uses large path weights.
   add_perft_test(gpu_depth10 ${start10} --startpos --depth 10)
+
+  # Divides a search into parts, then reads the total back from the file.
+  set(checkpoint ${CMAKE_CURRENT_BINARY_DIR}/start10.checkpoint)
+  add_test(NAME checkpoint_reset COMMAND ${CMAKE_COMMAND} -E rm -f ${checkpoint})
+  add_perft_test(checkpoint_parts ${start10}
+    --startpos --depth 10 --gpus 0,0 --checkpoint ${checkpoint})
+  add_perft_test(checkpoint_finished ${start10}
+    --startpos --depth 10 --checkpoint ${checkpoint})
+  set_tests_properties(checkpoint_reset PROPERTIES FIXTURES_SETUP reset)
+  set_tests_properties(checkpoint_parts PROPERTIES
+    FIXTURES_REQUIRED reset FIXTURES_SETUP finished)
+  set_tests_properties(checkpoint_finished PROPERTIES
+    FIXTURES_REQUIRED finished)
 
   # Several workers on one device take the same path as several devices.
   set(workers --startpos --gpus 0,0,0)

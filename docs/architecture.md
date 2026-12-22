@@ -43,6 +43,7 @@ flowchart TD
 | `chess_position.hpp` | The packed 40-byte board |
 | `chess_leaf.hpp`, `chess_bulk.hpp` | Counting one and two plies without a move list |
 | `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
+| `checkpoint.cpp` | Finished parts of long searches |
 | `gpu_perft.cu` | Memory, scheduling and several GPUs |
 
 All `chess_*` headers run on both the CPU and the GPU.
@@ -173,6 +174,24 @@ estimate excludes CUDA startup and contention on the host.
 | Startpos D9, uncached | 1.09 s | 0.55 s | 0.30 s |
 | Startpos D10, default | 1.47 s | 0.85 s | 0.46 s |
 | Startpos D11, default | 15.5 s | 7.9 s | 4.3 s |
+
+### Checkpoints
+
+`--checkpoint` divides a search by position hash at the same ply as several GPUs
+do, but into parts that run one after another. Tables are drained at the end of
+each part, so its count is final and only that number has to be saved. The file
+is replaced atomically and ends with a checksum. Its version must change whenever
+a hash that divides positions changes, since old parts would no longer fit.
+
+Dividing higher up would repeat fewer plies but searches far more equal positions
+in different parts. Startpos depth 12 in eight parts, estimated from the first
+one to three parts, against 157 s undivided:
+
+| Plies left at the division | Estimated time |
+| --- | ---: |
+| 4 | 164 s |
+| 5 | 366 s |
+| 6 | 446 s |
 
 ### Uncached totals
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <exception>
@@ -18,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "gpu_count.hpp"
 #include "gpu_expand.hpp"
 #include "gpu_merge.hpp"
@@ -149,6 +151,10 @@ Share divide(int depth, const GpuConfig &config, bool split) {
   return share;
 }
 
+// Every part repeats the plies above the division, which takes a growing share
+// of deep searches. Startpos parts take seconds up to depth 12.
+unsigned default_parts(int depth) { return 4u << std::clamp(depth - 11, 0, 8); }
+
 // Shares equal positions between batches. The memory is allocated on first use
 // because reserving gigabytes takes longer than many searches.
 struct SharedTable {
@@ -217,8 +223,23 @@ public:
   using Clock = std::chrono::steady_clock;
   static constexpr std::chrono::seconds kInterval{5};
 
-  Progress(size_t workers, double expected)
-      : expected(expected), counted(workers) {}
+  // Earlier runs may have counted some nodes already.
+  Progress(size_t workers, double expected, double nodes = 0,
+           double seconds = 0)
+      : expected(expected), finished(nodes), counted(workers),
+        begin(Clock::now() - std::chrono::duration_cast<Clock::duration>(
+                                 std::chrono::duration<double>(seconds))) {}
+
+  double seconds() const {
+    return std::chrono::duration<double>(Clock::now() - begin).count();
+  }
+
+  // Ends a part of the search. The worker counts the next one from zero.
+  void finish(size_t worker, double nodes) {
+    const std::lock_guard lock(mutex);
+    finished += nodes;
+    counted[worker] = 0;
+  }
 
   void report(size_t worker, double nodes) {
     const std::lock_guard lock(mutex);
@@ -227,7 +248,8 @@ public:
     if (now < next)
       return;
     next = now + kInterval;
-    const double total = std::accumulate(counted.begin(), counted.end(), 0.0);
+    const double total =
+        std::accumulate(counted.begin(), counted.end(), finished);
     const double elapsed = std::chrono::duration<double>(now - begin).count();
     std::ostringstream line;
     line << "progress: " << std::fixed << std::setprecision(1);
@@ -254,10 +276,11 @@ private:
   }
 
   double expected;
+  double finished;
   std::vector<double> counted;
   std::mutex mutex;
-  Clock::time_point begin = Clock::now();
-  Clock::time_point next = begin + kInterval;
+  Clock::time_point begin;
+  Clock::time_point next = Clock::now() + kInterval;
 };
 
 // Memory and settings of one worker.
@@ -642,8 +665,7 @@ private:
 std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                               const GpuConfig &config, bool split,
                               const Share &share = {},
-                              Progress *progress = nullptr,
-                              size_t worker = 0) {
+                              Progress *progress = nullptr, size_t worker = 0) {
   if (split && boards.size() > 0xffffffffu)
     throw std::overflow_error("too many roots");
   if (config.stack_size_bytes > 0)
@@ -699,8 +721,7 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     return std::vector<NodeCount>(split ? boards.size() : 1,
                                   split ? 1 : boards.size());
   const auto &devices = config.devices;
-  Progress progress(std::max<size_t>(devices.size(), 1),
-                    config.expected_nodes);
+  Progress progress(std::max<size_t>(devices.size(), 1), config.expected_nodes);
   Progress *const reporter = config.progress ? &progress : nullptr;
   // Searches this shallow finish before a second device has started.
   if (devices.size() < 2 || depth < 4) {
@@ -753,6 +774,78 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
   return total;
 }
 
+// Searches the parts missing in the checkpoint. Every device takes the next one
+// when it is ready, so devices of different speed stay busy.
+NodeCount search_parts(const std::vector<Board> &boards, int depth,
+                       const GpuConfig &config, double &earlier_seconds) {
+  if (depth < 4 || !config.packed)
+    throw std::invalid_argument("--checkpoint requires a deeper GPU search");
+  const Share share = divide(depth, config, false);
+  const bool fixed = config.checkpoint_parts > 0;
+  Checkpoint checkpoint(config.checkpoint,
+                        {.position = config.position,
+                         .depth = depth,
+                         .divided_at = share.depth,
+                         .waiting = share.range.waiting,
+                         .parts = fixed ? unsigned(config.checkpoint_parts)
+                                        : default_parts(depth)},
+                        fixed);
+  earlier_seconds = checkpoint.seconds();
+  if (checkpoint.finished_parts())
+    std::cerr << "checkpoint: continuing with " << checkpoint.finished_parts()
+              << " of " << checkpoint.parts() << " parts finished\n";
+
+  std::vector<unsigned> missing;
+  for (unsigned part = 0; part < checkpoint.parts(); ++part)
+    if (!checkpoint.finished(part))
+      missing.push_back(part);
+
+  const std::vector<int> devices =
+      config.devices.empty() ? std::vector<int>{0} : config.devices;
+  Progress progress(devices.size(), config.expected_nodes,
+                    double(checkpoint.total()), earlier_seconds);
+  std::mutex saving;
+  std::atomic<size_t> next = 0;
+  std::atomic<bool> failed = false;
+  std::vector<std::exception_ptr> errors(devices.size());
+  std::vector<std::thread> workers;
+  for (size_t i = 0; i < devices.size(); ++i)
+    workers.emplace_back([&, i] {
+      try {
+        check_cuda(cudaSetDevice(devices[i]), "select device");
+        for (size_t item; !failed && (item = next++) < missing.size();) {
+          const unsigned part = missing[item];
+          Share own = share;
+          own.range = share.range.part(part, checkpoint.parts());
+          own.per_device =
+              std::count(devices.begin(), devices.end(), devices[i]);
+          const NodeCount nodes =
+              search(boards, depth, config, false, own,
+                     config.progress ? &progress : nullptr, i)
+                  .front();
+          progress.finish(i, double(nodes));
+          const std::lock_guard lock(saving);
+          checkpoint.save(part, nodes, progress.seconds());
+          if (config.progress) {
+            std::ostringstream line;
+            line << "checkpoint: " << checkpoint.finished_parts() << " of "
+                 << checkpoint.parts() << " parts saved\n";
+            std::cerr << line.str();
+          }
+        }
+      } catch (...) {
+        failed = true;
+        errors[i] = std::current_exception();
+      }
+    });
+  for (auto &worker : workers)
+    worker.join();
+  for (const auto &error : errors)
+    if (error)
+      std::rethrow_exception(error);
+  return checkpoint.total();
+}
+
 } // namespace
 
 std::vector<DeviceInfo> query_devices() {
@@ -787,6 +880,12 @@ NodeCount gpu_perft_total(const std::vector<Board> &boards, int depth,
                           const GpuConfig &config) {
   return boards.empty() ? 0
                         : search_devices(boards, depth, config, false).front();
+}
+
+NodeCount gpu_perft_checkpointed(const std::vector<Board> &boards, int depth,
+                                 const GpuConfig &config,
+                                 double &earlier_seconds) {
+  return search_parts(boards, depth, config, earlier_seconds);
 }
 
 } // namespace gpu_perft
