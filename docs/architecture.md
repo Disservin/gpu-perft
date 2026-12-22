@@ -45,6 +45,7 @@ flowchart TD
 | `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
 | `side_key.hpp`, `parts.cpp` | Planning the parts of deep searches |
 | `checkpoint.cpp` | Finished parts of long searches |
+| `progress.cpp` | Reports of `--progress` |
 | `gpu_perft.cu` | Memory, scheduling and several GPUs |
 
 All `chess_*` headers run on both the CPU and the GPU.

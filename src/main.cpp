@@ -40,7 +40,7 @@ Options:
   --part-range <a>-<b>       Search only these parts, to share the work
   --import <file>            Add the parts of another checkpoint, repeatable
   --plan                     Divide shallower searches like depth 13 and up
-  --progress                 Print the running count every 5 seconds
+  --progress                 Print speed, parts and time left every 5 s
   --timing                   Print the traversal time
   --help                     Print this text
 )";

@@ -20,6 +20,7 @@ add_executable(gpu-perft
   src/checkpoint.cpp
   src/node_count.cpp
   src/parts.cpp
+  src/progress.cpp
   src/gpu_perft.cu
 )
 

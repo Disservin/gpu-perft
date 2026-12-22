@@ -177,6 +177,7 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
       above += parents[i].weight;
     if ((divided <= kMaxDivided && above <= kMaxAbove) ||
         __builtin_popcountll(node.cube.mask) == kMaxCubeBits) {
+      node.cube.size = divided;
       done.push_back(node.cube);
       continue;
     }
@@ -210,13 +211,14 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
       }
     }
     if (best < 0) { // a single key
+      node.cube.size = divided;
       done.push_back(node.cube);
       continue;
     }
     for (const SideKey value : {0, 1}) {
       Node half;
       half.cube = {node.cube.mask | SideKey(1) << best,
-                   node.cube.value | value << best};
+                   node.cube.value | value << best, 0};
       for (const auto &k : node.keys)
         if (half.cube.contains(k.key))
           half.keys.push_back(k);

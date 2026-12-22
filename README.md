@@ -90,14 +90,23 @@ on the GPU use only the first device of the list. Repeating a number, as in
 `0,0`, starts several workers on one device. That is slower and only useful for
 testing. With `--timing` every worker prints its own traversal time.
 
-Long searches can report the running count to stderr every five seconds:
+Long searches can report their state to stderr every five seconds:
 
 ```bash
 ./build/gpu-perft --startpos --depth 13 --progress
 ```
 
-Startpos depths 9 to 15 also show a percentage and a rough time left, based on
-the known totals. The result never depends on them.
+```
+12.4% | 2515/20283 parts | 1.41e4 tnps (5 min: 1.38e4) | 4:58:10 elapsed | 35:06:00 left, done Thu 14:20
+  GPU 0: part 2516, 4 plies left, 6 s | GPU 1: part 2517, 5 plies left, 2 s | 3 oversized
+```
+
+On a terminal the lines are updated in place, unless `--timing` prints between
+them. The time left is based on the known totals for startpos depths 9 to 15.
+Other searches use the estimated sizes of finished parts, and show no time left
+if they are not divided into parts. Times are in hours, minutes and seconds. The
+second line only appears for searches in parts. Oversized parts did not fit into
+memory at once and take longer. The result never depends on any of this.
 
 Very long searches can be interrupted and continued:
 

@@ -41,6 +41,7 @@ GPU_PERFT_HD_INLINE SideKey side_key(const Position &p, bool waiting) {
 // All keys that agree with `value` in the bits of `mask`.
 struct KeyCube {
   SideKey mask = 0, value = 0;
+  double size = 0; // estimated positions, only for progress reports
 
   GPU_PERFT_HD_INLINE bool contains(SideKey key) const {
     return (key & mask) == value;

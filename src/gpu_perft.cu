@@ -25,6 +25,7 @@
 #include "gpu_expand.hpp"
 #include "gpu_merge.hpp"
 #include "parts.hpp"
+#include "progress.hpp"
 
 namespace gpu_perft {
 
@@ -268,73 +269,6 @@ struct SharedTable {
   }
 };
 
-// Prints how much all workers have counted so far. Doubles are precise enough
-// here and the final result does not depend on them.
-class Progress {
-public:
-  using Clock = std::chrono::steady_clock;
-  static constexpr std::chrono::seconds kInterval{5};
-
-  // Earlier runs may have counted some nodes already.
-  Progress(size_t workers, double expected, double nodes = 0,
-           double seconds = 0)
-      : expected(expected), finished(nodes), counted(workers),
-        begin(Clock::now() - std::chrono::duration_cast<Clock::duration>(
-                                 std::chrono::duration<double>(seconds))) {}
-
-  double seconds() const {
-    return std::chrono::duration<double>(Clock::now() - begin).count();
-  }
-
-  // Ends a part of the search. The worker counts the next one from zero.
-  void finish(size_t worker, double nodes) {
-    const std::lock_guard lock(mutex);
-    finished += nodes;
-    counted[worker] = 0;
-  }
-
-  void report(size_t worker, double nodes) {
-    const std::lock_guard lock(mutex);
-    counted[worker] = nodes;
-    const auto now = Clock::now();
-    if (now < next)
-      return;
-    next = now + kInterval;
-    const double total =
-        std::accumulate(counted.begin(), counted.end(), finished);
-    const double elapsed = std::chrono::duration<double>(now - begin).count();
-    std::ostringstream line;
-    line << "progress: " << std::fixed << std::setprecision(1);
-    if (expected > 0)
-      line << 100 * total / expected << "%, ";
-    line << std::scientific << std::setprecision(3) << total
-         << " nodes, elapsed " << clock_time(elapsed);
-    if (expected > total && total > 0)
-      line << ", eta " << clock_time(elapsed * (expected / total - 1));
-    line << "\n";
-    std::cerr << line.str();
-  }
-
-private:
-  static std::string clock_time(double seconds) {
-    // An early estimate can be absurdly large.
-    const auto s = static_cast<long long>(std::min(seconds, 1e15));
-    std::ostringstream out;
-    out << std::setfill('0');
-    if (s >= 3600)
-      out << s / 3600 << ':' << std::setw(2);
-    out << s / 60 % 60 << ':' << std::setw(2) << s % 60;
-    return out.str();
-  }
-
-  double expected;
-  double finished;
-  std::vector<double> counted;
-  std::mutex mutex;
-  Clock::time_point begin;
-  Clock::time_point next = Clock::now() + kInterval;
-};
-
 // Memory and settings of one worker.
 struct Workspace {
   bool split, packed, fast_count, cache, queue;
@@ -562,6 +496,11 @@ struct Search {
 
   // Called between kernels. Only reads the clock unless a report is due, since
   // reading the totals waits for all queued kernels.
+  void set_plies_left(int plies) {
+    if (ws.progress)
+      ws.progress->set_plies_left(ws.worker, plies);
+  }
+
   void poll_progress() {
     if (!ws.progress)
       return;
@@ -711,6 +650,7 @@ private:
         ws.cache ? finish_moves<true> : finish_moves<false>;
     for (unsigned start = 0; start < n; start += QueuedMove::max_parents) {
       const unsigned parents = std::min(QueuedMove::max_parents, n - start);
+      set_plies_left(3);
       clear(ws.size, 1, "clear move count");
       expand<<<blocks_for(parents, ws.threads), ws.threads,
                ws.threads * MoveWindow::bytes_per_thread>>>(
@@ -785,6 +725,7 @@ private:
                        int depth, const HashRange &wanted, double kept) {
     SharedTable &shared = *table_at(depth);
     for (unsigned done = 0; done < n;) {
+      set_plies_left(depth);
       // No chunk can overflow the table, even at maximum fanout. Chunks shrink
       // as it fills up.
       const unsigned room = shared.limit - shared.count;
@@ -934,6 +875,8 @@ public:
         ++overflows;
       }
     }
+    if (ws.progress)
+      ws.progress->add_oversized();
     ws.overlap_tables(false);
     return search(boards);
   }
@@ -1006,7 +949,7 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     return std::vector<NodeCount>(split ? boards.size() : 1,
                                   split ? 1 : boards.size());
   const auto &devices = config.devices;
-  Progress progress(std::max<size_t>(devices.size(), 1), config.expected_nodes);
+  Progress progress(devices, config.expected_nodes, !config.timing);
   Progress *const reporter = config.progress ? &progress : nullptr;
   // Searches this shallow finish before a second device has started.
   if (devices.size() < 2 || depth < 4) {
@@ -1105,8 +1048,23 @@ PartsResult search_parts(const std::vector<Board> &boards, int depth,
 
   const std::vector<int> devices =
       config.devices.empty() ? std::vector<int>{0} : config.devices;
-  Progress progress(devices.size(), config.expected_nodes,
-                    double(checkpoint.total()), result.earlier_seconds);
+  const auto size = [&](unsigned part) {
+    return planned ? plan[part].size : 1.0;
+  };
+  const unsigned end =
+      std::min<size_t>(checkpoint.parts(), size_t(config.last_part) + 1);
+  double selected_size = 0, missing_size = 0;
+  for (unsigned part = config.first_part; part < end; ++part)
+    selected_size += size(part);
+  for (const unsigned part : missing)
+    missing_size += size(part);
+  const unsigned selected = end - config.first_part;
+  Progress progress(devices, config.expected_nodes, !config.timing);
+  progress.resume(double(checkpoint.total()), result.earlier_seconds);
+  progress.plan(selected, selected - unsigned(missing.size()), selected_size,
+                selected_size - missing_size,
+                checkpoint.finished_parts() + missing.size() ==
+                    checkpoint.parts());
   std::mutex saving, setup;
   std::map<int, unsigned> waiting;
   for (const int device : devices)
@@ -1129,20 +1087,15 @@ PartsResult search_parts(const std::vector<Board> &boards, int depth,
         starting.unlock();
         for (size_t item; !failed && (item = next++) < missing.size();) {
           const unsigned part = missing[item];
+          progress.start_part(i, part);
           if (planned)
             worker.select_part(plan[part]);
           else
             worker.select_range(share.range.part(part, checkpoint.parts()));
           const NodeCount nodes = worker.run(boards).front();
-          progress.finish(i, double(nodes));
+          progress.finish_part(i, double(nodes), size(part));
           const std::lock_guard lock(saving);
           checkpoint.save(part, nodes, progress.seconds());
-          if (config.progress && !config.checkpoint.empty()) {
-            std::ostringstream line;
-            line << "checkpoint: " << checkpoint.finished_parts() << " of "
-                 << checkpoint.parts() << " parts finished\n";
-            std::cerr << line.str();
-          }
         }
       } catch (...) {
         failed = true;
