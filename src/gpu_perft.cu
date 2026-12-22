@@ -23,6 +23,7 @@
 #include "gpu_count.hpp"
 #include "gpu_expand.hpp"
 #include "gpu_merge.hpp"
+#include "parts.hpp"
 
 namespace gpu_perft {
 
@@ -68,6 +69,7 @@ size_t free_memory() {
 template <class T> struct Buffer {
   T *data = nullptr;
   size_t size = 0;
+  bool borrowed = false;
 
   Buffer() = default;
   explicit Buffer(size_t n) { allocate(n); }
@@ -81,9 +83,17 @@ template <class T> struct Buffer {
       check_cuda(cudaMalloc(&data, n * sizeof(T)), "allocate perft buffer");
     size = n;
   }
+  // Uses memory that belongs to somebody else.
+  void borrow(T *memory, size_t n) {
+    release();
+    data = memory;
+    size = n;
+    borrowed = true;
+  }
   void release() {
-    if (data)
+    if (data && !borrowed)
       cudaFree(data);
+    borrowed = false;
     data = nullptr;
     size = 0;
   }
@@ -116,9 +126,19 @@ bool wants_tables(int depth, const GpuConfig &config, bool split, bool queue) {
 
 // Upper levels hold far fewer positions than the last one. Merging them
 // completely removes repeated work from every level below.
-constexpr int kMaxTables = 4;
+constexpr int kMaxTables = 5;
 int wanted_levels(int depth, bool queue) {
-  return queue ? std::clamp(depth - 8, 1, kMaxTables) : 1;
+  return queue ? std::clamp(depth - 8, 1, 4) : 1;
+}
+
+// Whether to divide the search by a plan. Otherwise the highest table overflows
+// in deep searches, and then every level below repeats work.
+bool wants_plan(int depth, const GpuConfig &config, bool split) {
+  const bool queue = wants_queue(depth, config, split);
+  if (!queue || !wants_tables(depth, config, split, queue) || depth < 8 ||
+      config.checkpoint_parts > 0)
+    return false;
+  return config.plan || depth >= (config.checkpoint.empty() ? 13 : 12);
 }
 
 // The part of a search done by one worker. All workers repeat the first plies,
@@ -164,6 +184,12 @@ struct SharedTable {
   unsigned count = 0;
   // Parents expanded since the last reset, scaled by the partition kept.
   double parents = 0;
+  bool started = false;
+  // Positions per parent when the table was last emptied.
+  double growth = 0;
+  // For --timing
+  double searched = 0;
+  int fills = 0;
   Buffer<Position> dense;
   Buffer<Total> slots;
   Buffer<unsigned> used;
@@ -173,7 +199,6 @@ struct SharedTable {
   // `reusable` ones are released first.
   static unsigned affordable(size_t wanted, unsigned per_device,
                              size_t reserve = 0, size_t reusable = 0) {
-    constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
     const size_t entries =
         free_memory() / 4 * 3 / per_device / entry_bytes + reusable;
     while (wanted && wanted + reserve > entries)
@@ -186,6 +211,8 @@ struct SharedTable {
   // too small, take all.
   void start(unsigned expected_parents, bool complete, unsigned batch,
              size_t reserve) {
+    forget();
+    started = true;
     const size_t enough =
         complete && !limit ? 16ull * expected_parents : maximum;
     size_t wanted = std::max(batch, 1u << 20);
@@ -199,8 +226,32 @@ struct SharedTable {
       throw std::runtime_error("insufficient memory for the leaf table");
     clear(slots.data, slots.size, "clear leaf slots");
     clear(used.data, 1, "clear leaf count");
+  }
+
+  void forget() {
+    if (parents >= 1000)
+      growth = count / parents;
+    searched += count;
+    ++fills;
     count = 0;
     parents = 0;
+    started = false;
+  }
+
+  // Bytes per position including its slots.
+  static constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
+
+  // Uses given memory instead of allocating any.
+  void place(char *memory, size_t bytes, unsigned batch) {
+    // Slots are chosen with 32 bits.
+    const size_t size = std::min<size_t>(bytes / entry_bytes, 1u << 30);
+    if (size < batch)
+      throw std::runtime_error("insufficient GPU memory for a planned search");
+    limit = maximum = unsigned(size);
+    slots.borrow(reinterpret_cast<Total *>(memory), 2 * size);
+    dense.borrow(reinterpret_cast<Position *>(slots.data + slots.size), size);
+    if (!used.data)
+      used.allocate(1);
   }
 
   void resize(unsigned size, unsigned batch) {
@@ -303,6 +354,14 @@ struct Workspace {
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
+  // Which side keys are still useful for a planned part, by plies left.
+  bool planned = false;
+  static constexpr int kFilters = 9;
+  Buffer<unsigned> keys;
+  Buffer<char> arena;
+  // Tables of planned parts take over the memory of levels that are finished.
+  // Then some of them must not overflow.
+  bool overlapping = false;
 
   Progress *progress = nullptr; // shared by all workers, null if disabled
   size_t worker = 0;
@@ -310,9 +369,10 @@ struct Workspace {
       Progress::Clock::now() + Progress::kInterval;
 
   Workspace(size_t boards, int depth, const GpuConfig &config, bool split,
-            const Share &share)
+            const Share &share, bool planned = false)
       : split(split), packed(config.packed), fast_count(config.fast_count),
         cache(config.cache && !split && depth >= 3), share(share),
+        planned(planned),
         threads(std::clamp(config.threads_per_block, 32, 256) / 32 * 32),
         totals(2 * (split ? boards : 1)) {
     clear(totals.data, totals.size, "clear totals");
@@ -343,8 +403,103 @@ struct Workspace {
       scratch.allocate(capacity);
       table.allocate(2ull * capacity);
     }
-    if (wants_tables(depth, config, split, queue))
+    if (planned)
+      reserve_tables(depth);
+    else if (wants_tables(depth, config, split, queue))
       plan_tables(depth, config.leaf_tables == LeafTables::On);
+  }
+
+  // Forgets everything about the last search.
+  void reset() {
+    clear(totals.data, totals.size, "clear totals");
+    clear(counters.data, counters.size, "clear counters");
+    for (SharedTable &shared : tables) {
+      shared.forget();
+      shared.searched = 0;
+      shared.fills = 0;
+    }
+  }
+
+  // Prints how many positions each table passed on.
+  void describe(std::ostream &out) {
+    for (int i = levels; i-- > 0;)
+      out << "  " << i + 3
+          << " plies left: " << tables[i].searched + tables[i].count
+          << " positions, " << tables[i].fills << " fills of "
+          << tables[i].limit << "\n";
+  }
+
+  // Limits the next search to one part of a plan.
+  void select_part(const KeyCube &cube) {
+    select_cube<<<blocks_for(kKeyWords), kSimpleBlock>>>(cube, keys.data);
+    check_launch("select part");
+    for (int i = 1; i < kFilters; ++i)
+      select_predecessors<<<blocks_for(kKeyWords), kSimpleBlock>>>(
+          keys.data + size_t(i - 1) * kKeyWords,
+          keys.data + size_t(i) * kKeyWords, i % 2 == 1);
+    check_launch("select earlier positions");
+  }
+
+  // The filter for positions with `depth` plies left.
+  KeyFilter filter(int depth) const {
+    const int i = depth - kPlanDepth;
+    if (!planned || i < 0 || i >= kFilters)
+      return {};
+    const unsigned *const own = keys.data + size_t(i) * kKeyWords;
+    return {own, i > 0 ? own - kKeyWords : nullptr, i % 2 == 0};
+  }
+
+  // All parts use the same memory.
+  void reserve_tables(int depth) {
+    if (!queue)
+      throw std::runtime_error("insufficient GPU memory for a planned search");
+    keys.allocate(size_t(kFilters) * kKeyWords);
+    levels = std::clamp(depth - 8, 2, kMaxTables);
+    // Leave memory for other applications. Windows swaps when it runs out.
+    const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
+    // The order of parents takes one more word for each.
+    order.allocate(bytes / 2 / SharedTable::entry_bytes);
+    arena.allocate(bytes - order.size * sizeof(unsigned));
+    overlap_tables(true);
+  }
+
+  // Divides the arena. The search finishes the tables from the top down. While
+  // it does, at most three of them are in use:
+  //
+  //   | 6 plies left | 5 plies left | 4 plies left |
+  //   |              |        7 plies left         |
+  //   |        3 plies left         | 4 plies left |
+  //
+  // This works if the tables with 4 and 6 plies left do not overflow. Otherwise
+  // TableOverflow ends the search and it has to be repeated with separate
+  // tables.
+  void overlap_tables(bool overlap) {
+    overlapping = overlap;
+    const auto place = [&](int level, double first, double last) {
+      const auto at = [&](double x) {
+        return size_t(double(arena.size) * x) / 64 * 64;
+      };
+      if (level < levels)
+        tables[level].place(arena.data + at(first), at(last) - at(first),
+                            capacity);
+    };
+    if (overlap) {
+      const double six = levels > 3 ? 0.27 : 0, four = 0.63;
+      place(3, 0, six);
+      place(2, six, four);
+      place(1, four, 1);
+      place(4, six, 1);
+      place(0, 0, levels > 2 ? four : 0.6);
+      return;
+    }
+    constexpr double shares[kMaxTables] = {0.23, 0.35, 0.32, 0.07, 0.03};
+    const double sum = std::accumulate(shares, shares + levels, 0.0);
+    double first = 0;
+    for (int i = 0; i < levels; ++i) {
+      const double last = first + shares[i] / sum;
+      place(i, first, std::min(last, 1.0));
+      first = last;
+    }
   }
 
   void plan_tables(int depth, bool required) {
@@ -366,6 +521,9 @@ struct Workspace {
     }
   }
 };
+
+// A planned part does not fit into overlapping tables.
+struct TableOverflow {};
 
 // Traverses the tree depth first in batches. Copies continue one level deeper.
 struct Search {
@@ -472,7 +630,7 @@ private:
       return;
     }
     if (merge && children)
-      children = merge_scratch(children);
+      children = merge_scratch(children, ws.filter(depth - 1));
     Search next = *this;
     next.arena += ws.capacity;
     next.visit(arena, children, depth - 1);
@@ -480,12 +638,12 @@ private:
 
   // Moves the distinct positions from the scratch buffer to the arena and
   // returns their number.
-  unsigned merge_scratch(unsigned n) {
+  unsigned merge_scratch(unsigned n, KeyFilter filter) {
     const unsigned slots = std::bit_ceil(2 * n);
     clear(ws.table.data, slots, "clear transpositions");
     clear(ws.size, 1, "clear unique count");
-    group_positions<<<blocks_for(n), kSimpleBlock>>>(ws.scratch.data, n,
-                                                     ws.table.data, slots - 1);
+    group_positions<<<blocks_for(n), kSimpleBlock>>>(
+        ws.scratch.data, n, ws.table.data, slots - 1, filter);
     check_launch("group positions");
     compact_positions<<<blocks_for(slots), kSimpleBlock>>>(
         ws.scratch.data, arena, ws.table.data, slots, ws.size);
@@ -599,6 +757,78 @@ private:
     check_launch("order parents");
   }
 
+  // Expands parents into the shared table and drains it whenever it is full.
+  // `kept` is the fraction of children in the wanted range.
+  void insert_children(const Position *input, const unsigned *order, unsigned n,
+                       int depth, const HashRange &wanted, double kept) {
+    SharedTable &shared = *table_at(depth);
+    for (unsigned done = 0; done < n;) {
+      // No chunk can overflow the table, even at maximum fanout. Chunks shrink
+      // as it fills up.
+      const unsigned room = shared.limit - shared.count;
+      if (room < shared.limit / 32) {
+        if (ws.overlapping && !may_overflow(depth))
+          throw TableOverflow{};
+        complete = false;
+        drain(depth);
+        start_table(depth, n, false);
+        continue;
+      }
+      const unsigned chunk =
+          std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
+      expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
+                    ws.threads * MoveWindow::bytes_per_thread>>>(
+          input, order, done, chunk, shared.dense.data, shared.slots.data,
+          unsigned(shared.slots.size), shared.used.data, wanted,
+          ws.filter(depth - 1));
+      check_launch("collect shared positions");
+      shared.count = read(shared.used.data, "read shared position count");
+      shared.parents += chunk * kept;
+      done += chunk;
+      poll_progress();
+    }
+  }
+
+  // Whether the table can be drained while those above are still in use.
+  bool may_overflow(int depth) const {
+    const int level = depth - collect_depth();
+    return level != 1 && level != 3;
+  }
+
+  // Collects an upper level of a planned part. If it does not fit, sweep the
+  // parents once per hash range. The first range shows how wide the others may
+  // be.
+  void collect_planned(const Position *input, unsigned n, int depth) {
+    SharedTable &shared = *table_at(depth);
+    if (!shared.started)
+      start_table(depth, n, complete);
+    const double expected = shared.growth * n;
+    if ((ws.overlapping && !may_overflow(depth)) ||
+        shared.count + expected < 0.8 * shared.limit) {
+      insert_children(input, nullptr, n, depth, {}, 1);
+      return;
+    }
+    // Positions per unit of the hash
+    double density = expected / HashRange::end;
+    for (unsigned first = 0; first < HashRange::end;) {
+      if (shared.count) {
+        drain(depth);
+        start_table(depth, n, false);
+      }
+      const double width = std::max(0.8 * shared.limit / density, 1024.0);
+      const unsigned left = HashRange::end - first;
+      const unsigned size = width < left ? unsigned(width) : left;
+      HashRange range;
+      range.first = first;
+      range.last = first + size;
+      const double before = shared.searched;
+      insert_children(input, nullptr, n, depth, range, range.fraction());
+      density = (shared.searched - before + shared.count) / size;
+      density = std::max(density, 1e-3);
+      first += size;
+    }
+  }
+
   // Expands parents into the shared table of this level. If their children are
   // likely to overflow it, the last level takes the parents in groups with few
   // common children. Levels above sweep the parents once per partition, chosen
@@ -610,12 +840,22 @@ private:
         depth - 1 == share_depth ? ws.share.range : HashRange{};
     const double kept = range.fraction();
 
+    if (ws.planned && depth > collect_depth()) {
+      collect_planned(input, n, depth);
+      return;
+    }
+
     unsigned parts = 1;
     const unsigned *order = nullptr;
     const SharedTable *above = table_at(depth + 1);
-    if (above && above->parents) {
-      // Successive levels grow at similar rates.
-      const double expected = 1.2 * above->count / above->parents * n * kept;
+    // Successive levels grow at similar rates, but not if a plan prunes them.
+    // Its parts are alike instead, and the first one starts with a guess.
+    const double growth = ws.planned ? (shared.growth > 0 ? shared.growth : 8)
+                          : above && above->parents
+                              ? above->count / above->parents
+                              : 0;
+    if (growth > 0) {
+      const double expected = 1.2 * growth * n * kept;
       const unsigned limit = shared.limit ? shared.limit : shared.maximum;
       if (expected > limit && depth == collect_depth()) {
         sort_parents(input, n);
@@ -624,7 +864,7 @@ private:
         parts = unsigned(std::min(max_partitions, expected / limit + 1));
     }
 
-    if (!shared.limit)
+    if (!shared.started)
       start_table(depth, n, complete);
     const auto flush = [&] {
       drain(depth);
@@ -634,81 +874,104 @@ private:
       const HashRange wanted = range.part(part, parts);
       if (parts > 1 && shared.count)
         flush();
-      for (unsigned done = 0; done < n;) {
-        // No chunk can overflow the table, even at maximum fanout. Chunks
-        // shrink as it fills up.
-        const unsigned room = shared.limit - shared.count;
-        if (room < shared.limit / 32) {
-          complete = false;
-          flush();
-          continue;
-        }
-        const unsigned chunk =
-            std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
-        expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
-                      ws.threads * MoveWindow::bytes_per_thread>>>(
-            input, order, done, chunk, shared.dense.data, shared.slots.data,
-            unsigned(shared.slots.size - 1), shared.used.data,
-            !wanted.everything(), wanted);
-        check_launch("collect shared positions");
-        shared.count = read(shared.used.data, "read shared position count");
-        shared.parents += chunk * kept / parts;
-        done += chunk;
-        poll_progress();
-      }
+      insert_children(input, order, n, depth, wanted, kept / parts);
     }
   }
 };
 
-// Runs one worker on the current device. Returns one count per board if split
-// and a single one otherwise.
-std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
-                              const GpuConfig &config, bool split,
-                              const Share &share = {},
-                              Progress *progress = nullptr, size_t worker = 0) {
-  if (split && boards.size() > 0xffffffffu)
-    throw std::overflow_error("too many roots");
-  if (config.stack_size_bytes > 0)
-    check_cuda(cudaDeviceSetLimit(cudaLimitStackSize, config.stack_size_bytes),
-               "set stack size");
-  Workspace ws(boards.size(), depth, config, split, share);
-  ws.progress = progress;
-  ws.worker = worker;
-  Search traversal(ws);
+// Searches on the current device and keeps its memory for further parts.
+class Worker {
+public:
+  Worker(size_t boards, int depth, const GpuConfig &config, bool split,
+         const Share &share = {}, bool planned = false,
+         Progress *progress = nullptr, size_t index = 0)
+      : depth(depth), config(config), split(split),
+        ws((set_stack_size(config), boards), depth, config, split, share,
+           planned) {
+    ws.progress = progress;
+    ws.worker = index;
+  }
 
-  const auto begin = std::chrono::steady_clock::now();
-  std::vector<Position> host(ws.batch);
-  for (size_t start = 0; start < boards.size(); start += ws.batch) {
-    const unsigned n = std::min(ws.batch, boards.size() - start);
-    for (unsigned i = 0; i < n; ++i) {
-      const Board &board = boards[start + i];
-      host[i] = Position::pack(board, split ? start + i : 1);
-      if (config.packed && board.side_to_move == Black)
-        host[i] = host[i].reverse();
+  void select_part(const KeyCube &cube) { ws.select_part(cube); }
+  void select_range(const HashRange &range) { ws.share.range = range; }
+
+  // Returns one count per board if split and a single one otherwise.
+  std::vector<NodeCount> run(const std::vector<Board> &boards) {
+    if (split && boards.size() > 0xffffffffu)
+      throw std::overflow_error("too many roots");
+    if (!ws.planned)
+      return search(boards);
+    // Repeat the few parts that are too large. Give up on overlapping if they
+    // are not few.
+    ++parts;
+    if (4 * overflows < parts + 8) {
+      ws.overlap_tables(true);
+      try {
+        return search(boards);
+      } catch (const TableOverflow &) {
+        ++overflows;
+      }
     }
-    upload(ws.storage.data, host.data(), n, "upload roots");
-    traversal.visit(ws.storage.data, n, depth);
+    ws.overlap_tables(false);
+    return search(boards);
   }
-  traversal.finish_tables();
 
-  std::vector<Total> words(ws.totals.size);
-  download(words.data(), ws.totals.data, words.size(), "download totals");
-  if (config.timing) {
-    const std::chrono::duration<double, std::milli> elapsed =
-        std::chrono::steady_clock::now() - begin;
-    // Several workers may print at once.
-    std::ostringstream line;
-    line << "traversal: " << elapsed.count() << " ms\n";
-    std::cerr << line.str();
+private:
+  std::vector<NodeCount> search(const std::vector<Board> &boards) {
+    ws.reset();
+    Search traversal(ws);
+
+    const auto begin = std::chrono::steady_clock::now();
+    std::vector<Position> host(ws.batch);
+    for (size_t start = 0; start < boards.size(); start += ws.batch) {
+      const unsigned n = std::min(ws.batch, boards.size() - start);
+      for (unsigned i = 0; i < n; ++i) {
+        const Board &board = boards[start + i];
+        host[i] = Position::pack(board, split ? start + i : 1);
+        if (config.packed && board.side_to_move == Black)
+          host[i] = host[i].reverse();
+      }
+      upload(ws.storage.data, host.data(), n, "upload roots");
+      traversal.visit(ws.storage.data, n, depth);
+    }
+    traversal.finish_tables();
+
+    std::vector<Total> words(ws.totals.size);
+    download(words.data(), ws.totals.data, words.size(), "download totals");
+    if (config.timing) {
+      const std::chrono::duration<double, std::milli> elapsed =
+          std::chrono::steady_clock::now() - begin;
+      // Several workers may print at once.
+      std::ostringstream line;
+      line << "traversal: " << elapsed.count() << " ms\n";
+      if (ws.planned && !ws.overlapping)
+        line << "  separate tables\n";
+      if (ws.planned)
+        ws.describe(line);
+      std::cerr << line.str();
+    }
+    if (read(ws.overflow, "check overflow"))
+      throw std::overflow_error("perft exceeds 128 bits");
+
+    std::vector<NodeCount> result(words.size() / 2);
+    for (size_t i = 0; i < result.size(); ++i)
+      result[i] = NodeCount(words[2 * i + 1]) << 64 | words[2 * i];
+    return result;
   }
-  if (read(ws.overflow, "check overflow"))
-    throw std::overflow_error("perft exceeds 128 bits");
 
-  std::vector<NodeCount> result(words.size() / 2);
-  for (size_t i = 0; i < result.size(); ++i)
-    result[i] = NodeCount(words[2 * i + 1]) << 64 | words[2 * i];
-  return result;
-}
+  static void set_stack_size(const GpuConfig &config) {
+    if (config.stack_size_bytes > 0)
+      check_cuda(
+          cudaDeviceSetLimit(cudaLimitStackSize, config.stack_size_bytes),
+          "set stack size");
+  }
+
+  int depth;
+  const GpuConfig &config;
+  bool split;
+  unsigned parts = 0, overflows = 0;
+  Workspace ws;
+};
 
 // Divides the search between one worker per listed device and adds their
 // counts.
@@ -727,7 +990,8 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
   if (devices.size() < 2 || depth < 4) {
     check_cuda(cudaSetDevice(devices.empty() ? 0 : devices[0]),
                "select device");
-    return search(boards, depth, config, split, {}, reporter);
+    return Worker(boards.size(), depth, config, split, {}, false, reporter)
+        .run(boards);
   }
   if (!config.packed)
     throw std::invalid_argument("several GPUs require packed positions");
@@ -755,7 +1019,9 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     workers.emplace_back([&, i, share] {
       try {
         check_cuda(cudaSetDevice(devices[i]), "select device");
-        results[i] = search(boards, depth, config, split, share, reporter, i);
+        results[i] = Worker(boards.size(), depth, config, split, share, false,
+                            reporter, i)
+                         .run(boards);
       } catch (...) {
         errors[i] = std::current_exception();
       }
@@ -775,61 +1041,77 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
 }
 
 // Searches the parts missing in the checkpoint. Every device takes the next one
-// when it is ready, so devices of different speed stay busy.
-NodeCount search_parts(const std::vector<Board> &boards, int depth,
-                       const GpuConfig &config, double &earlier_seconds) {
+// when it is ready, so devices of different speed stay busy. Without a file the
+// parts are kept in memory only.
+PartsResult search_parts(const std::vector<Board> &boards, int depth,
+                         const GpuConfig &config) {
   if (depth < 4 || !config.packed)
     throw std::invalid_argument("--checkpoint requires a deeper GPU search");
-  const Share share = divide(depth, config, false);
+  // Side keys describe a single position, so a prefix cannot be planned.
+  const bool planned = boards.size() == 1 && wants_plan(depth, config, false);
+  const Share share = planned ? Share{} : divide(depth, config, false);
+  std::vector<KeyCube> plan;
+  if (planned)
+    plan = plan_parts(boards.front(), depth);
   const bool fixed = config.checkpoint_parts > 0;
   Checkpoint checkpoint(config.checkpoint,
                         {.position = config.position,
                          .depth = depth,
-                         .divided_at = share.depth,
+                         .divided_at = planned ? kPlanDepth : share.depth,
                          .waiting = share.range.waiting,
-                         .parts = fixed ? unsigned(config.checkpoint_parts)
-                                        : default_parts(depth)},
-                        fixed);
-  earlier_seconds = checkpoint.seconds();
+                         .parts = planned ? unsigned(plan.size())
+                                  : fixed ? unsigned(config.checkpoint_parts)
+                                          : default_parts(depth),
+                         .plan = planned ? plan_fingerprint(plan) : 0},
+                        fixed || planned);
+  for (const std::string &path : config.imports)
+    checkpoint.import(path);
+  PartsResult result;
+  result.earlier_seconds = checkpoint.seconds();
   if (checkpoint.finished_parts())
     std::cerr << "checkpoint: continuing with " << checkpoint.finished_parts()
               << " of " << checkpoint.parts() << " parts finished\n";
 
+  if (config.first_part >= checkpoint.parts())
+    throw std::invalid_argument("--part-range starts after the last part, " +
+                                std::to_string(checkpoint.parts() - 1));
   std::vector<unsigned> missing;
-  for (unsigned part = 0; part < checkpoint.parts(); ++part)
+  for (unsigned part = config.first_part;
+       part < checkpoint.parts() && part <= config.last_part; ++part)
     if (!checkpoint.finished(part))
       missing.push_back(part);
 
   const std::vector<int> devices =
       config.devices.empty() ? std::vector<int>{0} : config.devices;
   Progress progress(devices.size(), config.expected_nodes,
-                    double(checkpoint.total()), earlier_seconds);
+                    double(checkpoint.total()), result.earlier_seconds);
   std::mutex saving;
   std::atomic<size_t> next = 0;
   std::atomic<bool> failed = false;
   std::vector<std::exception_ptr> errors(devices.size());
   std::vector<std::thread> workers;
-  for (size_t i = 0; i < devices.size(); ++i)
+  for (size_t i = 0; i < devices.size() && !missing.empty(); ++i)
     workers.emplace_back([&, i] {
       try {
         check_cuda(cudaSetDevice(devices[i]), "select device");
+        Share own = share;
+        own.per_device = std::count(devices.begin(), devices.end(), devices[i]);
+        Worker worker(boards.size(), depth, config, false, own, planned,
+                      config.progress ? &progress : nullptr, i);
         for (size_t item; !failed && (item = next++) < missing.size();) {
           const unsigned part = missing[item];
-          Share own = share;
-          own.range = share.range.part(part, checkpoint.parts());
-          own.per_device =
-              std::count(devices.begin(), devices.end(), devices[i]);
-          const NodeCount nodes =
-              search(boards, depth, config, false, own,
-                     config.progress ? &progress : nullptr, i)
-                  .front();
+          if (planned)
+            worker.select_part(plan[part]);
+          else
+            worker.select_range(share.range.part(part, checkpoint.parts()));
+          const NodeCount nodes = worker.run(boards).front();
           progress.finish(i, double(nodes));
           const std::lock_guard lock(saving);
           checkpoint.save(part, nodes, progress.seconds());
-          if (config.progress) {
+          if (config.progress && !config.checkpoint.empty()) {
             std::ostringstream line;
             line << "checkpoint: " << checkpoint.finished_parts() << " of "
-                 << checkpoint.parts() << " parts saved\n";
+                 << checkpoint.parts() << " parts finished\n";
             std::cerr << line.str();
           }
         }
@@ -840,10 +1122,14 @@ NodeCount search_parts(const std::vector<Board> &boards, int depth,
     });
   for (auto &worker : workers)
     worker.join();
+  checkpoint.flush();
   for (const auto &error : errors)
     if (error)
       std::rethrow_exception(error);
-  return checkpoint.total();
+  result.nodes = checkpoint.total();
+  result.parts = checkpoint.parts();
+  result.finished_parts = checkpoint.finished_parts();
+  return result;
 }
 
 } // namespace
@@ -882,10 +1168,13 @@ NodeCount gpu_perft_total(const std::vector<Board> &boards, int depth,
                         : search_devices(boards, depth, config, false).front();
 }
 
-NodeCount gpu_perft_checkpointed(const std::vector<Board> &boards, int depth,
-                                 const GpuConfig &config,
-                                 double &earlier_seconds) {
-  return search_parts(boards, depth, config, earlier_seconds);
+bool uses_parts(int depth, const GpuConfig &config) {
+  return !config.checkpoint.empty() || wants_plan(depth, config, false);
+}
+
+PartsResult gpu_perft_parts(const std::vector<Board> &boards, int depth,
+                            const GpuConfig &config) {
+  return search_parts(boards, depth, config);
 }
 
 } // namespace gpu_perft

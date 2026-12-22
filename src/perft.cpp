@@ -40,11 +40,18 @@ PerftResult run_total(const Board &board, int depth,
   result.cpu_prefix_depth = depth - result.gpu_launch_depth;
   std::vector<Board> frontier;
   build_frontier(board, result.cpu_prefix_depth, frontier);
-  result.nodes =
-      config.gpu.checkpoint.empty()
-          ? gpu_perft_total(frontier, result.gpu_launch_depth, config.gpu)
-          : gpu_perft_checkpointed(frontier, result.gpu_launch_depth,
-                                   config.gpu, result.earlier_seconds);
+  if (frontier.size() != 1 ||
+      !uses_parts(result.gpu_launch_depth, config.gpu)) {
+    result.nodes =
+        gpu_perft_total(frontier, result.gpu_launch_depth, config.gpu);
+    return result;
+  }
+  const PartsResult parts =
+      gpu_perft_parts(frontier, result.gpu_launch_depth, config.gpu);
+  result.nodes = parts.nodes;
+  result.earlier_seconds = parts.earlier_seconds;
+  result.parts = parts.parts;
+  result.finished_parts = parts.finished_parts;
   return result;
 }
 

@@ -36,7 +36,10 @@ Options:
   --threads <n>              CUDA block size, 128 by default
   --stack-size <bytes>       CUDA stack size
   --checkpoint <file>        Save finished parts and continue from them
-  --checkpoint-parts <n>     Number of parts, chosen by depth by default
+  --checkpoint-parts <n>     Divide by hash into n parts instead of planning
+  --part-range <a>-<b>       Search only these parts, to share the work
+  --import <file>            Add the parts of another checkpoint, repeatable
+  --plan                     Divide shallower searches like depth 13 and up
   --progress                 Print the running count every 5 seconds
   --timing                   Print the traversal time
   --help                     Print this text
@@ -80,15 +83,18 @@ Options parse_options(int argc, char **argv) {
       {"--classic-count", [&] { gpu.fast_count = false; }},
       {"--materialize", [&] { gpu.materialize = true; }},
       {"--progress", [&] { gpu.progress = true; }},
+      {"--plan", [&] { gpu.plan = true; }},
       {"--timing", [&] { gpu.timing = true; }},
       {"--help", [&] { options.help = true; }},
       {"-h", [&] { options.help = true; }},
   };
-  const std::map<std::string, std::string *> strings = {
+  std::map<std::string, std::string *> strings = {
       {"--fen", &options.fen},
       {"--gpus", &options.gpus},
       {"--checkpoint", &gpu.checkpoint},
   };
+  std::string range, import;
+  strings.insert({{"--part-range", &range}, {"--import", &import}});
   const std::map<std::string, int *> numbers = {
       {"--depth", &options.depth},
       {"--cpu-fallback-depth", &config.cpu_fallback_depth},
@@ -104,15 +110,28 @@ Options parse_options(int argc, char **argv) {
     if (const auto flag = flags.find(arg); flag != flags.end())
       flag->second();
     else if (const auto text = strings.find(arg);
-             text != strings.end() && has_value)
+             text != strings.end() && has_value) {
       *text->second = argv[++i];
-    else if (const auto number = numbers.find(arg);
-             number != numbers.end() && has_value)
+      if (arg == "--import")
+        gpu.imports.push_back(import);
+    } else if (const auto number = numbers.find(arg);
+               number != numbers.end() && has_value)
       *number->second = parse_int(arg, argv[++i]);
     else
       throw UsageError("Unknown or incomplete argument: " + arg);
   }
 
+  if (!range.empty()) {
+    const std::size_t dash = range.find('-');
+    const int first = parse_int("--part-range", range);
+    const int last = dash == std::string::npos
+                         ? first
+                         : parse_int("--part-range", range.substr(dash + 1));
+    if (first < 0 || last < first)
+      throw UsageError("--part-range expects two part numbers, such as 0-99");
+    gpu.first_part = unsigned(first);
+    gpu.last_part = unsigned(last);
+  }
   if (!options.help && options.depth < 0)
     throw UsageError("--depth is required");
   return options;
@@ -213,7 +232,12 @@ void print_result(const PerftResult &result, const PerftConfig &config,
     std::cout << "\n";
   }
   const double nps = seconds > 0 ? double(result.nodes) / seconds : 0;
-  std::cout << "nodes: " << decimal(result.nodes) << "\n"
+  const bool complete = result.finished_parts == result.parts;
+  if (!complete)
+    std::cout << "incomplete: " << result.finished_parts << " of "
+              << result.parts << " parts finished\n";
+  std::cout << (complete ? "nodes: " : "nodes so far: ")
+            << decimal(result.nodes) << "\n"
             << "time: " << std::fixed << std::setprecision(3) << seconds
             << " s";
   if (result.earlier_seconds > 0)
@@ -238,6 +262,10 @@ void run(int argc, char **argv) {
        config.launch_depth > 0))
     throw std::invalid_argument(
         "--checkpoint requires packed GPU totals without --launch-depth");
+  if (config.gpu.checkpoint.empty() &&
+      (!config.gpu.imports.empty() || config.gpu.last_part != ~0u))
+    throw std::invalid_argument(
+        "--import and --part-range require --checkpoint");
   if (config.gpu.checkpoint_parts < 0 ||
       (config.gpu.checkpoint_parts && config.gpu.checkpoint.empty()))
     throw std::invalid_argument(

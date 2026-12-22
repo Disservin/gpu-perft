@@ -78,6 +78,29 @@ int main(int argc, char **argv) {
   other.waiting = false;
   expect_throw([&] { Checkpoint(path, other, false); }, "other division");
 
+  {
+    const std::string other_path = path + ".other";
+    std::filesystem::remove(other_path);
+    {
+      Checkpoint elsewhere(other_path, key, true);
+      elsewhere.save(3, 11, 4);
+      elsewhere.save(2, 7, 5);
+    }
+    Checkpoint memory("", key, true);
+    memory.import(path);
+    memory.import(other_path);
+    expect(memory.finished_parts() == 3 && memory.total() == large + 18 &&
+               memory.seconds() == 7.5,
+           "imports parts once");
+    Checkpoint conflict("", key, true);
+    conflict.save(2, 8, 1);
+    expect_throw([&] { conflict.import(path); }, "conflicting import");
+    std::filesystem::remove(other_path);
+  }
+  other = key;
+  other.plan = 5;
+  expect_throw([&] { Checkpoint(path, other, false); }, "other plan");
+
   const std::string text = read(path);
   for (std::size_t size = 0; size < text.size(); ++size) {
     write(path, text.substr(0, size));

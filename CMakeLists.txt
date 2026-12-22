@@ -19,6 +19,7 @@ add_executable(gpu-perft
   src/perft.cpp
   src/checkpoint.cpp
   src/node_count.cpp
+  src/parts.cpp
   src/gpu_perft.cu
 )
 
@@ -46,6 +47,13 @@ if(BUILD_TESTING)
   add_test(NAME cpu_checkpoint_file
     COMMAND checkpoint-test ${CMAKE_CURRENT_BINARY_DIR}/unit.checkpoint)
 
+  # Checks that pruning by side keys never loses a position.
+  add_executable(side-key-test
+    tests/side_key_test.cpp src/parts.cpp src/chess.cpp)
+  target_include_directories(side-key-test PRIVATE src)
+  target_compile_options(side-key-test PRIVATE -O2)
+  add_test(NAME cpu_side_keys COMMAND side-key-test 1000)
+
   # Runs gpu-perft with the remaining arguments and checks the node count.
   function(add_perft_test name nodes)
     add_test(NAME ${name} COMMAND gpu-perft ${ARGN})
@@ -61,6 +69,7 @@ if(BUILD_TESTING)
   set(start8 84998978956)
   set(start9 2439530234167)
   set(start10 69352859712417)
+  set(start11 2097651003696806)
   set(kiwipete4 4085603)
   set(kiwipete6 8031647685)
 
@@ -110,6 +119,26 @@ if(BUILD_TESTING)
     FIXTURES_REQUIRED reset FIXTURES_SETUP finished)
   set_tests_properties(checkpoint_finished PROPERTIES
     FIXTURES_REQUIRED finished)
+
+  # Planned parts, searched in two halves that are then combined.
+  set(planned --startpos --depth 11 --plan)
+  set(half ${CMAKE_CURRENT_BINARY_DIR}/start11)
+  add_test(NAME plan_reset
+    COMMAND ${CMAKE_COMMAND} -E rm -f ${half}.first ${half}.second)
+  add_test(NAME plan_first COMMAND gpu-perft ${planned}
+    --checkpoint ${half}.first --part-range 0)
+  add_perft_test(plan_import ${start11} ${planned}
+    --checkpoint ${half}.second --import ${half}.first)
+  set_tests_properties(plan_reset PROPERTIES FIXTURES_SETUP plan_clean)
+  set_tests_properties(plan_first PROPERTIES
+    FIXTURES_REQUIRED plan_clean FIXTURES_SETUP plan_half
+    PASS_REGULAR_EXPRESSION "incomplete: 1 of")
+  set_tests_properties(plan_import PROPERTIES FIXTURES_REQUIRED plan_half)
+  add_perft_test(plan_kiwipete 15493944087984 ${kiwipete} --depth 8 --plan)
+  add_perft_test(plan_position3 14621463323674 ${position3} --depth 11 --plan)
+  # So little memory for each worker that overlapping tables overflow.
+  add_perft_test(plan_overflow ${start11} ${planned}
+    --gpus 0,0,0,0,0,0,0,0 --timing)
 
   # Several workers on one device take the same path as several devices.
   set(workers --startpos --gpus 0,0,0)

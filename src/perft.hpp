@@ -22,8 +22,14 @@ struct GpuConfig {
   // File that keeps the finished parts of a total, empty for none. An existing
   // one is continued.
   std::string checkpoint;
-  int checkpoint_parts = 0; // 0 chooses by depth
-  std::string position;     // written to the checkpoint to recognize the search
+  // Divides by hash into this many parts, 0 plans them from the position.
+  int checkpoint_parts = 0;
+  // Search only these parts, both included.
+  unsigned first_part = 0, last_part = ~0u;
+  // Checkpoints of the same search made elsewhere.
+  std::vector<std::string> imports;
+  bool plan = false;    // plan parts from depth 8 instead of 13
+  std::string position; // written to the checkpoint to recognize the search
   // Print the running count to stderr every few seconds.
   bool progress = false;
   // Known total used only to report percentages, 0 if unknown.
@@ -57,6 +63,8 @@ struct PerftResult {
   int cpu_prefix_depth = 0;
   // Time spent by earlier runs that a checkpoint continued.
   double earlier_seconds = 0;
+  // Parts of the search. The total is incomplete until all are finished.
+  unsigned parts = 0, finished_parts = 0;
 };
 
 struct DeviceInfo {
@@ -82,10 +90,17 @@ std::vector<NodeCount> gpu_perft_split(const std::vector<Board> &boards,
 // The sum over all boards.
 NodeCount gpu_perft_total(const std::vector<Board> &boards, int depth,
                           const GpuConfig &config);
-// The same, divided into parts that are saved to config.checkpoint. Sets the
-// time that earlier runs took.
-NodeCount gpu_perft_checkpointed(const std::vector<Board> &boards, int depth,
-                                 const GpuConfig &config,
-                                 double &earlier_seconds);
+
+struct PartsResult {
+  NodeCount nodes = 0;
+  double earlier_seconds = 0;
+  unsigned parts = 0, finished_parts = 0;
+};
+// Whether a total should be divided into parts.
+bool uses_parts(int depth, const GpuConfig &config);
+// The sum over parts that run one after another and are saved to
+// config.checkpoint if that is set.
+PartsResult gpu_perft_parts(const std::vector<Board> &boards, int depth,
+                            const GpuConfig &config);
 
 } // namespace gpu_perft

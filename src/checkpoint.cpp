@@ -21,6 +21,8 @@ namespace {
 // parts. Older files would then give wrong totals.
 constexpr const char *kHeader = "gpu-perft checkpoint 1";
 constexpr unsigned kMaxParts = 1u << 15;
+constexpr unsigned kMaxPlannedParts = 1u << 22;
+constexpr std::chrono::seconds kSaveInterval{5};
 
 NodeCount parse_count(const std::string &text) {
   if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos)
@@ -33,6 +35,13 @@ NodeCount parse_count(const std::string &text) {
     n = 10 * n + value;
   }
   return n;
+}
+
+std::string division(const Checkpoint::Key &key) {
+  return std::to_string(key.divided_at) +
+         (key.plan      ? " plan " + std::to_string(key.plan)
+          : key.waiting ? " waiting"
+                        : " position");
 }
 
 // FNV-1a, which detects damage from truncation or editing.
@@ -74,7 +83,7 @@ void write_durably(const std::string &path, const std::string &text) {
 
 Checkpoint::Checkpoint(std::string name, Key search, bool fixed_parts)
     : path(std::move(name)), key(std::move(search)) {
-  if (std::filesystem::exists(path)) {
+  if (!path.empty() && std::filesystem::exists(path)) {
     std::ifstream file(path);
     std::stringstream content;
     if (!file || !(content << file.rdbuf()))
@@ -90,7 +99,7 @@ Checkpoint::Checkpoint(std::string name, Key search, bool fixed_parts)
     load(in, fixed_parts);
     return;
   }
-  if (!key.parts || key.parts > kMaxParts)
+  if (!key.parts || key.parts > (key.plan ? kMaxPlannedParts : kMaxParts))
     throw std::invalid_argument("--checkpoint-parts expects 1 to 32768");
   done.resize(key.parts);
   counts.resize(key.parts);
@@ -115,12 +124,11 @@ void Checkpoint::load(std::istream &in, bool fixed_parts) {
   check(field("position") == key.position, "belongs to another position");
   check(field("depth") == std::to_string(key.depth),
         "belongs to another depth");
-  check(field("division") == std::to_string(key.divided_at) +
-                                 (key.waiting ? " waiting" : " position"),
+  check(field("division") == division(key),
         "was made with other search options");
   try {
     const NodeCount parts = parse_count(field("parts"));
-    check(parts && parts <= kMaxParts, "is damaged");
+    check(parts && parts <= kMaxPlannedParts, "is damaged");
     check(!fixed_parts || parts == key.parts,
           "has another number of parts, leave out --checkpoint-parts");
     key.parts = unsigned(parts);
@@ -160,14 +168,54 @@ void Checkpoint::save(unsigned part, NodeCount nodes, double seconds) {
   done[part] = true;
   counts[part] = nodes;
   elapsed = seconds;
-  write();
+  pending = true;
+  if (std::chrono::steady_clock::now() - written >= kSaveInterval)
+    write();
 }
 
-void Checkpoint::write() const {
+void Checkpoint::flush() {
+  if (pending)
+    write();
+}
+
+Checkpoint::~Checkpoint() {
+  try {
+    flush();
+  } catch (const std::exception &) {
+    // Nobody is left to handle it. Searches call flush() themselves.
+  }
+}
+
+void Checkpoint::import(const std::string &other) {
+  if (!std::filesystem::exists(other))
+    throw std::runtime_error("cannot read checkpoint " + other);
+  const Checkpoint source(other, key, true);
+  bool added = false;
+  for (unsigned i = 0; i < key.parts; ++i) {
+    if (!source.done[i])
+      continue;
+    if (done[i] && counts[i] != source.counts[i])
+      throw std::runtime_error("checkpoint " + other + " disagrees on part " +
+                               std::to_string(i));
+    added |= !done[i];
+    done[i] = true;
+    counts[i] = source.counts[i];
+  }
+  total(); // must not overflow
+  if (added) {
+    elapsed += source.elapsed;
+    write();
+  }
+}
+
+void Checkpoint::write() {
+  pending = false;
+  written = std::chrono::steady_clock::now();
+  if (path.empty())
+    return;
   std::ostringstream out;
   out << kHeader << "\nposition " << key.position << "\ndepth " << key.depth
-      << "\ndivision " << key.divided_at
-      << (key.waiting ? " waiting" : " position") << "\nparts " << key.parts
+      << "\ndivision " << division(key) << "\nparts " << key.parts
       << "\nseconds " << elapsed << "\n";
   for (unsigned i = 0; i < key.parts; ++i)
     if (done[i])

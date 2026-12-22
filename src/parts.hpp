@@ -1,0 +1,22 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "side_key.hpp"
+
+namespace gpu_perft {
+
+// Plies left at which a planned search is divided. The key belongs to the side
+// that has just moved there.
+constexpr int kPlanDepth = 4;
+
+// Divides a search of `depth` plies by the key of one side. The cubes cover all
+// keys without overlap, so every position belongs to exactly one part. Sizes
+// are estimates and affect only the speed. Every machine gets the same result.
+std::vector<KeyCube> plan_parts(const Board &board, int depth);
+
+// Identifies a plan.
+std::uint64_t plan_fingerprint(const std::vector<KeyCube> &parts);
+
+} // namespace gpu_perft

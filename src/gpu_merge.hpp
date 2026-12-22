@@ -9,6 +9,7 @@
 #include <cuda/atomic>
 
 #include "gpu_expand.hpp"
+#include "side_key.hpp"
 
 namespace gpu_perft {
 
@@ -39,16 +40,76 @@ __device__ __forceinline__ unsigned table_slot(Total hash, unsigned mask) {
   return unsigned(hash ^ (hash >> 32)) & mask;
 }
 
+// Pruning for one part of a planned search
+
+// Drops positions that cannot reach the part any more. `keys` has one bit for
+// every side key and is null if all positions are kept.
+struct KeyFilter {
+  const unsigned *keys = nullptr;
+  // The keys still useful after the next ply, null at the division.
+  const unsigned *next = nullptr;
+  bool waiting = false; // which side the key describes
+
+  __device__ __forceinline__ bool contains(const Position &p) const {
+    if (!keys)
+      return true;
+    const unsigned key = side_key(p, waiting);
+    if (!has(keys, key))
+      return false;
+    if (!next || has(next, key))
+      return true;
+    // The key has to change. See if this position allows it.
+    const auto wanted = [&](unsigned after) { return has(next, after); };
+    return waiting ? any_key_after_captures(key, attacked_key(p), wanted)
+                   : any_key_after_move(key, KeyMoves(p), wanted);
+  }
+
+  __device__ __forceinline__ static bool has(const unsigned *set,
+                                             unsigned key) {
+    return set[key >> 5] >> (key & 31) & 1;
+  }
+};
+constexpr unsigned kKeyWords = 1u << (kSideKeyBits - 5);
+
+__global__ void select_cube(KeyCube cube, unsigned *keys) {
+  const unsigned i = global_index();
+  if (i >= kKeyWords)
+    return;
+  unsigned word = 0;
+  for (unsigned b = 0; b < 32; ++b)
+    word |= unsigned(cube.contains(i << 5 | b)) << b;
+  keys[i] = word;
+}
+
+// Selects the keys that may turn into one of `next` with one move.
+__global__ void select_predecessors(const unsigned *next, unsigned *keys,
+                                    bool own_move) {
+  const unsigned i = global_index();
+  if (i >= kKeyWords)
+    return;
+  const auto wanted = [&](unsigned key) { return KeyFilter::has(next, key); };
+  unsigned word = 0;
+  for (unsigned b = 0; b < 32; ++b) {
+    const unsigned key = i << 5 | b;
+    word |= unsigned(own_move ? any_key_after_move(key, KeyMoves(), wanted)
+                              : any_key_after_reply(key, wanted))
+            << b;
+  }
+  keys[i] = word;
+}
+
 // Merging within one batch
 
-// Slots hold the index of a representative in the low word and its path count in
-// the high word, so one atomic operation updates both.
+// Slots hold the index of a representative in the low word and its path count
+// in the high word, so one atomic operation updates both.
 __global__ void group_positions(const Position *input, unsigned n, Total *table,
-                                unsigned mask) {
+                                unsigned mask, KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
     return;
   const Position p = input[i];
+  if (!filter.contains(p))
+    return;
   const Total weight = Total(p.root) << 32;
   unsigned slot = table_slot(position_hash(p), mask);
   for (;; slot = (slot + 1) & mask) {
@@ -89,7 +150,7 @@ struct HashRange {
   unsigned first = 0, last = end;
   bool waiting = true;
 
-  bool everything() const { return !first && last == end; }
+  GPU_PERFT_HD_INLINE bool everything() const { return !first && last == end; }
   double fraction() const { return double(last - first) / end; }
   // One of several equal parts.
   HashRange part(unsigned index, unsigned count) const {
@@ -152,12 +213,13 @@ __global__ void order_groups(const Position *input, unsigned n,
 // busy slot is skipped to avoid waiting on another lane of the same warp.
 __device__ __forceinline__ void insert_shared(const Position &p,
                                               Position *dense, Total *slots,
-                                              unsigned mask, unsigned *used) {
+                                              unsigned size, unsigned *used) {
   constexpr Total busy = 0xffffffffULL;
   const Total hash = position_hash(p);
   const unsigned tag = unsigned(hash >> 32);
-  unsigned index = table_slot(hash, mask);
-  for (;; index = (index + 1) & mask) {
+  // Scales the hash to a table of any size.
+  unsigned index = __umulhi(unsigned(hash) ^ tag, size);
+  for (;; index = index + 1 == size ? 0 : index + 1) {
     cuda::atomic_ref<Total, cuda::thread_scope_device> slot(slots[index]);
     Total old = slot.load(cuda::memory_order_acquire);
     if (!old &&
@@ -187,16 +249,17 @@ __device__ __forceinline__ void insert_shared(const Position &p,
 // `order` may be null.
 __global__ void __launch_bounds__(256, 2)
     expand_into(const Position *input, const unsigned *order, unsigned first,
-                unsigned n, Position *dense, Total *slots, unsigned mask,
-                unsigned *used, bool filter, HashRange range) {
+                unsigned n, Position *dense, Total *slots, unsigned size,
+                unsigned *used, HashRange range, KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
     return;
   extern __shared__ unsigned pool[];
   const Position p = input[order ? order[first + i] : first + i];
+  const bool everything = range.everything();
   for_each_child(p, pool, [&](const Position &child) {
-    if (!filter || range.contains(child))
-      insert_shared(child, dense, slots, mask, used);
+    if ((everything || range.contains(child)) && filter.contains(child))
+      insert_shared(child, dense, slots, size, used);
   });
 }
 
