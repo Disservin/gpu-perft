@@ -129,6 +129,10 @@ double known_nodes(const std::string &fen, int depth) {
     return 62854969236701747.0;
   case 13:
     return 1981066775000396239.0;
+  case 14:
+    return 61885021521585529237.0;
+  case 15:
+    return 2015099950053364471960.0;
   default:
     return 0;
   }
