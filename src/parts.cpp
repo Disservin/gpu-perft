@@ -25,7 +25,7 @@ std::uint64_t mix(std::uint64_t h) {
 }
 
 struct WeightedKey {
-  unsigned key;
+  SideKey key;
   double weight;
 };
 
@@ -34,6 +34,8 @@ struct WeightedKey {
 struct SoloMoves {
   std::vector<std::vector<WeightedKey>> keys; // by number of moves
   std::vector<double> total;
+  // Pairs of keys before and after the last move
+  std::vector<std::pair<SideKey, SideKey>> steps;
 
   SoloMoves(Board board, Color side, int moves) {
     // Let the side play as White.
@@ -56,11 +58,14 @@ private:
     return board;
   }
 
+  static SideKey key_of(const Board &board) {
+    return side_key(board.occupied[White], board.pieces[White][Pawn]);
+  }
+
   void count(const std::vector<Board> &boards, double weight) {
-    std::unordered_map<unsigned, double> found;
+    std::unordered_map<SideKey, double> found;
     for (const Board &board : boards)
-      found[side_key(board.occupied[White], board.pieces[White][Pawn])] +=
-          weight;
+      found[key_of(board)] += weight;
     std::vector<WeightedKey> sorted;
     for (const auto &[key, sum] : found)
       sorted.push_back({key, sum});
@@ -71,7 +76,7 @@ private:
   }
 
   // Replaces the boards by their distinct children, or by a sample of them.
-  static void advance(std::vector<Board> &boards, double &weight) {
+  void advance(std::vector<Board> &boards, double &weight) {
     constexpr std::size_t enough = 250'000;
     const auto order = [](const Position &p) {
       return std::tie(p.a, p.b, p.c, p.white, p.state);
@@ -85,13 +90,17 @@ private:
       boards.resize(kept);
     }
     std::vector<Position> next;
+    steps.clear();
     for (const Board &board : boards) {
       Move moves[kMaxMoves];
       const int n = generate_legal_moves(board, moves);
-      for (int i = 0; i < n; ++i)
-        if (!(board.occupied[Black] & bit(moves[i].to())))
-          next.push_back(
-              Position::pack(prepared(make_move(board, moves[i])), 0));
+      for (int i = 0; i < n; ++i) {
+        if (board.occupied[Black] & bit(moves[i].to()))
+          continue;
+        const Board child = prepared(make_move(board, moves[i]));
+        next.push_back(Position::pack(child, 0));
+        steps.emplace_back(key_of(board), key_of(child));
+      }
     }
     std::sort(next.begin(), next.end(), [&](const auto &a, const auto &b) {
       return order(a) < order(b);
@@ -101,6 +110,8 @@ private:
                              return a.same_board(b);
                            }),
                next.end());
+    std::sort(steps.begin(), steps.end());
+    steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
     boards.clear();
     for (const Position &p : next)
       boards.push_back(p.unpack());
@@ -110,7 +121,7 @@ private:
 // A key one move earlier and the known keys that may follow it.
 struct Parent {
   double weight;
-  std::vector<unsigned> next;
+  std::vector<SideKey> next;
 };
 
 struct Node {
@@ -135,16 +146,12 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
   const auto &last = mover.keys[own];
   std::vector<Parent> parents;
   {
-    std::vector<bool> known(std::size_t(1) << kSideKeyBits);
-    for (const auto &k : last)
-      known[k.key] = true;
+    auto step = mover.steps.begin();
     for (const auto &k : mover.keys[own - 1]) {
       Parent parent{k.weight * others, {}};
-      any_key_after_move(k.key, KeyMoves(), [&](unsigned next) {
-        if (known[next])
-          parent.next.push_back(next);
-        return false;
-      });
+      for (; step != mover.steps.end() && step->first <= k.key; ++step)
+        if (step->first == k.key)
+          parent.next.push_back(step->second);
       parents.push_back(std::move(parent));
     }
   }
@@ -163,12 +170,13 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
     double ones[kSideKeyBits]{};
     for (const auto &k : node.keys) {
       divided += k.weight;
-      for (unsigned bits = k.key; bits; bits &= bits - 1)
-        ones[__builtin_ctz(bits)] += k.weight;
+      for (SideKey bits = k.key; bits; bits &= bits - 1)
+        ones[__builtin_ctzll(bits)] += k.weight;
     }
     for (const unsigned i : node.parents)
       above += parents[i].weight;
-    if (divided <= kMaxDivided && above <= kMaxAbove) {
+    if ((divided <= kMaxDivided && above <= kMaxAbove) ||
+        __builtin_popcountll(node.cube.mask) == kMaxCubeBits) {
       done.push_back(node.cube);
       continue;
     }
@@ -176,14 +184,15 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
     // Parents that would be needed on both sides of each bit.
     double both[kSideKeyBits]{};
     for (const unsigned i : node.parents) {
-      unsigned one = 0, zero = 0;
-      for (const unsigned next : parents[i].next)
+      SideKey one = 0, zero = 0;
+      for (const SideKey next : parents[i].next)
         if (node.cube.contains(next)) {
           one |= next;
           zero |= ~next;
         }
-      for (unsigned bits = one & zero; bits; bits &= bits - 1)
-        both[__builtin_ctz(bits)] += parents[i].weight;
+      for (SideKey bits = one & zero & ((SideKey(1) << kSideKeyBits) - 1); bits;
+           bits &= bits - 1)
+        both[__builtin_ctzll(bits)] += parents[i].weight;
     }
     // Prefer an even division that needs few parents twice.
     int best = -1;
@@ -204,16 +213,16 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
       done.push_back(node.cube);
       continue;
     }
-    for (const unsigned value : {0u, 1u}) {
+    for (const SideKey value : {0, 1}) {
       Node half;
-      half.cube = {node.cube.mask | 1u << best,
+      half.cube = {node.cube.mask | SideKey(1) << best,
                    node.cube.value | value << best};
       for (const auto &k : node.keys)
         if (half.cube.contains(k.key))
           half.keys.push_back(k);
       for (const unsigned i : node.parents)
         if (std::any_of(parents[i].next.begin(), parents[i].next.end(),
-                        [&](unsigned k) { return half.cube.contains(k); }))
+                        [&](SideKey k) { return half.cube.contains(k); }))
           half.parents.push_back(i);
       open.push_back(std::move(half));
     }
@@ -223,7 +232,7 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
   // left from the start.
   std::sort(done.begin(), done.end(), [](const KeyCube &a, const KeyCube &b) {
     const auto place = [](const KeyCube &c) {
-      return mix(std::uint64_t(c.mask) << 32 | c.value);
+      return std::pair(mix(mix(c.mask) ^ c.value), c.value);
     };
     return place(a) < place(b);
   });
@@ -233,8 +242,7 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
 std::uint64_t plan_fingerprint(const std::vector<KeyCube> &parts) {
   std::uint64_t hash = parts.size();
   for (const KeyCube &part : parts)
-    hash = mix(hash ^ (std::uint64_t(part.mask) << 32 | part.value)) +
-           0x9e3779b97f4a7c15ULL;
+    hash = mix(mix(hash ^ part.mask) ^ part.value) + 0x9e3779b97f4a7c15ULL;
   return hash;
 }
 

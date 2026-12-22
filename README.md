@@ -112,9 +112,9 @@ missing part, and the list of GPUs may change between runs. A file that is damag
 or belongs to another search is refused.
 
 From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
-they repeat little work. Startpos has 189 parts at depth 13, 1,710 at depth 14 and
-14,331 at depth 15, mostly of a few seconds each. Depth 15 should take about 39
-hours on an RTX 4090. This is an estimate from only 20 parts, and neither depth 14
+they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 and
+20,283 at depth 15, mostly of a few seconds each. Depth 15 should take roughly 40
+hours on an RTX 4090. This is extrapolated from a few parts, and neither depth 14
 nor 15 has been run completely. Searches without a checkpoint are planned from
 depth 13, or from depth 8 with `--plan`.
 
@@ -126,8 +126,8 @@ Several machines can share a search without a connection between them. Give each
 its own parts and file, then combine the files:
 
 ```bash
-./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --part-range 0-7164
-./build/gpu-perft --startpos --depth 15 --checkpoint b.txt --part-range 7165-14330
+./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --part-range 0-10141
+./build/gpu-perft --startpos --depth 15 --checkpoint b.txt --part-range 10142-20282
 ./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --import b.txt
 ```
 

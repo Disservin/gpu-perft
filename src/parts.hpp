@@ -10,6 +10,8 @@ namespace gpu_perft {
 // Plies left at which a planned search is divided. The key belongs to the side
 // that has just moved there.
 constexpr int kPlanDepth = 4;
+// No part depends on more bits of the key.
+constexpr int kMaxCubeBits = 28;
 
 // Divides a search of `depth` plies by the key of one side. The cubes cover all
 // keys without overlap, so every position belongs to exactly one part. Sizes

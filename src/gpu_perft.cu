@@ -358,7 +358,11 @@ struct Workspace {
   // Which side keys are still useful for a planned part, by plies left.
   bool planned = false;
   static constexpr int kFilters = 9;
+  static constexpr unsigned kKeyWords = 1u << (kMaxCubeBits - 5);
   Buffer<unsigned> keys;
+  Buffer<unsigned> key_index;
+  SideKey part = 0; // the bits that define the parts
+  double selection_ms = 0;
   Buffer<char> arena;
   // Tables of planned parts take over the memory of levels that are finished.
   // Then some of them must not overflow.
@@ -423,6 +427,8 @@ struct Workspace {
 
   // Prints how many positions each table passed on.
   void describe(std::ostream &out) {
+    out << "  " << std::popcount(part) << " key bits, selected in "
+        << selection_ms << " ms\n";
     for (int i = levels; i-- > 0;)
       out << "  " << i + 3
           << " plies left: " << tables[i].searched + tables[i].count
@@ -431,14 +437,27 @@ struct Workspace {
   }
 
   // Limits the next search to one part of a plan.
-  void select_part(const KeyCube &cube) {
-    select_cube<<<blocks_for(kKeyWords), kSimpleBlock>>>(cube, keys.data);
-    check_launch("select part");
+  void select_part(const KeyCube &cube, bool timing) {
+    const auto begin = std::chrono::steady_clock::now();
+    part = cube.mask;
+    std::vector<unsigned> index(KeyIndex::size);
+    KeyIndex::fill(part, index.data());
+    upload(key_index.data, index.data(), index.size(), "write key index");
+    const unsigned value = KeyIndex::get(index.data(), cube.value);
+    const unsigned word = 1u << (value & 31);
+    clear(keys.data, kKeyWords, "clear part");
+    upload(keys.data + (value >> 5), &word, 1, "select part");
+    const unsigned count = 1u << std::popcount(part);
     for (int i = 1; i < kFilters; ++i)
-      select_predecessors<<<blocks_for(kKeyWords), kSimpleBlock>>>(
-          keys.data + size_t(i - 1) * kKeyWords,
-          keys.data + size_t(i) * kKeyWords, i % 2 == 1);
+      select_predecessors<<<blocks_for((count + 31) / 32), kSimpleBlock>>>(
+          filter(kPlanDepth + i), keys.data + size_t(i) * kKeyWords, count);
     check_launch("select earlier positions");
+    if (timing) {
+      check_cuda(cudaDeviceSynchronize(), "select earlier positions");
+      const std::chrono::duration<double, std::milli> elapsed =
+          std::chrono::steady_clock::now() - begin;
+      selection_ms = elapsed.count();
+    }
   }
 
   // The filter for positions with `depth` plies left.
@@ -447,7 +466,8 @@ struct Workspace {
     if (!planned || i < 0 || i >= kFilters)
       return {};
     const unsigned *const own = keys.data + size_t(i) * kKeyWords;
-    return {own, i > 0 ? own - kKeyWords : nullptr, i % 2 == 0};
+    return {own, i > 0 ? own - kKeyWords : nullptr, key_index.data, part,
+            i % 2 == 0};
   }
 
   // All parts use the same memory.
@@ -455,6 +475,7 @@ struct Workspace {
     if (!queue)
       throw std::runtime_error("insufficient GPU memory for a planned search");
     keys.allocate(size_t(kFilters) * kKeyWords);
+    key_index.allocate(KeyIndex::size);
     levels = std::clamp(depth - 8, 2, kMaxTables);
     // Leave memory for other applications. Windows swaps when it runs out.
     const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
@@ -893,7 +914,7 @@ public:
     ws.worker = index;
   }
 
-  void select_part(const KeyCube &cube) { ws.select_part(cube); }
+  void select_part(const KeyCube &cube) { ws.select_part(cube, config.timing); }
   void select_range(const HashRange &range) { ws.share.range = range; }
 
   // Returns one count per board if split and a single one otherwise.

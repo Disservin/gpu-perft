@@ -43,59 +43,51 @@ __device__ __forceinline__ unsigned table_slot(Total hash, unsigned mask) {
 // Pruning for one part of a planned search
 
 // Drops positions that cannot reach the part any more. `keys` has one bit for
-// every side key and is null if all positions are kept.
+// every value of the key bits in `mask` and is null if all positions are kept.
 struct KeyFilter {
   const unsigned *keys = nullptr;
   // The keys still useful after the next ply, null at the division.
   const unsigned *next = nullptr;
+  const unsigned *index = nullptr; // see KeyIndex
+  SideKey mask = 0;
   bool waiting = false; // which side the key describes
 
   __device__ __forceinline__ bool contains(const Position &p) const {
     if (!keys)
       return true;
-    const unsigned key = side_key(p, waiting);
+    const SideKey key = side_key(p, waiting);
     if (!has(keys, key))
       return false;
     if (!next || has(next, key))
       return true;
     // The key has to change. See if this position allows it.
-    const auto wanted = [&](unsigned after) { return has(next, after); };
-    return waiting ? any_key_after_captures(key, attacked_key(p), wanted)
-                   : any_key_after_move(key, KeyMoves(p), wanted);
+    const auto wanted = [&](SideKey after) { return has(next, after); };
+    return waiting ? any_key_after_reply(key, attacked_key(p) & mask, wanted)
+                   : any_key_after_move(p, mask, wanted);
   }
 
-  __device__ __forceinline__ static bool has(const unsigned *set,
-                                             unsigned key) {
-    return set[key >> 5] >> (key & 31) & 1;
+  __device__ __forceinline__ bool has(const unsigned *set, SideKey key) const {
+    const unsigned i = KeyIndex::get(index, key);
+    return set[i >> 5] >> (i & 31) & 1;
   }
 };
-constexpr unsigned kKeyWords = 1u << (kSideKeyBits - 5);
 
-__global__ void select_cube(KeyCube cube, unsigned *keys) {
-  const unsigned i = global_index();
-  if (i >= kKeyWords)
+// Selects the keys that may turn into one of filter.next with one move.
+__global__ void select_predecessors(KeyFilter filter, unsigned *keys,
+                                    unsigned count) {
+  const unsigned word = global_index();
+  if (word >= (count + 31) / 32)
     return;
-  unsigned word = 0;
-  for (unsigned b = 0; b < 32; ++b)
-    word |= unsigned(cube.contains(i << 5 | b)) << b;
-  keys[i] = word;
-}
-
-// Selects the keys that may turn into one of `next` with one move.
-__global__ void select_predecessors(const unsigned *next, unsigned *keys,
-                                    bool own_move) {
-  const unsigned i = global_index();
-  if (i >= kKeyWords)
-    return;
-  const auto wanted = [&](unsigned key) { return KeyFilter::has(next, key); };
-  unsigned word = 0;
-  for (unsigned b = 0; b < 32; ++b) {
-    const unsigned key = i << 5 | b;
-    word |= unsigned(own_move ? any_key_after_move(key, KeyMoves(), wanted)
-                              : any_key_after_reply(key, wanted))
-            << b;
+  const auto wanted = [&](SideKey key) { return filter.has(filter.next, key); };
+  unsigned bits = 0;
+  for (unsigned b = 0; b < 32 && (word << 5 | b) < count; ++b) {
+    const SideKey key = KeyIndex::key(filter.mask, word << 5 | b);
+    bits |=
+        unsigned(filter.waiting ? any_key_after_reply(key, key, wanted)
+                                : any_key_after_move(key, filter.mask, wanted))
+        << b;
   }
-  keys[i] = word;
+  keys[word] = bits;
 }
 
 // Merging within one batch

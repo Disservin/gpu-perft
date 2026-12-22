@@ -184,18 +184,21 @@ avoid this by giving each position with four plies left to one part, chosen by t
 position itself. Equal positions there always meet, so the expensive levels below
 repeat little. The cheaper levels above are repeated by several parts.
 
-The choice uses a 24-bit [key](../src/side_key.hpp) of the side that has just
-moved: its pieces on the back rank and its pawns on the second and third. A part is
-a set of keys that agree in some bits. One move changes few bits, so the GPU can
-work out which earlier keys may still lead to a part and drop all other positions.
+The choice uses a 48-bit [key](../src/side_key.hpp) of the side that has just
+moved: its pieces on the first three ranks and its pawns on the second to fourth. A
+part is a set of keys that agree in up to 28 bits. One move changes few bits, so the
+GPU can work out which earlier keys may still lead to a part and drop all other
+positions. Its tables number only the bits that define the part. They take a few
+milliseconds up to 20 bits and 1.6 s for the rare parts with 28.
 A position is also dropped if it needs a capture or move that it does not allow.
 These tests may keep useless positions but must never drop a useful one, which
 `side_key_test` checks on random games.
 
 [plan_parts](../src/parts.cpp) lists what each side can reach by moving alone.
 The number of positions is close to the product of both, which predicts the size of
-a part. It splits parts until they should fit into 24 GB. The plan does not depend
-on the device, so machines can share it. Its fingerprint is saved in checkpoints.
+a part. It splits parts until they should fit into 24 GB or have 28 bits. By this
+estimate, parts that stay too large hold 0.7% of the positions at startpos depth 15
+and 23% at depth 16. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.
 
 Levels finish from the top down, so tables take over the memory of finished ones.
 The tables with four and six plies left must not overflow then. A part where they
@@ -204,9 +207,11 @@ swept once per hash range if it does not fit.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |
-| D12 | 27 | 149 s | 10.1 billion | 9.18 billion |
-| D13 | 189 | 1,510 s | 93.5 billion | 85.4 billion |
-| D15, estimated from 20 parts | 14,331 | 39 h | | |
+| D12 | 27 | 147 s | 9.75 billion | 9.18 billion |
+| D13, with an earlier 24-bit key | 189 | 1,510 s | 93.5 billion | 85.4 billion |
+
+An earlier plan with a 24-bit key had 14,331 parts at depth 15. The first 20 predicted
+39 hours, but 22% of the positions were in larger parts that this sample missed.
 
 ### Checkpoints
 

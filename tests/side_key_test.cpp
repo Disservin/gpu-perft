@@ -4,6 +4,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <vector>
 
 #include "chess.hpp"
 #include "parts.hpp"
@@ -13,6 +14,7 @@ using namespace gpu_perft;
 int main(int argc, char **argv) {
   const int games = argc > 1 ? std::atoi(argv[1]) : 1000;
   std::mt19937 random(1);
+  std::mt19937_64 random64(1);
   const char *fens[] = {
       kStartPosFen,
       "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -34,19 +36,23 @@ int main(int argc, char **argv) {
       const int n = generate_legal_moves(view, moves);
       if (!n)
         break;
-      const unsigned mover = side_key(p, false), other = side_key(p, true);
+      const SideKey mover = side_key(p, false), other = side_key(p, true);
       for (int i = 0; i < n; ++i, ++checked) {
         const Position child = p.child(moves[i]);
-        const auto is = [](unsigned wanted) {
-          return [wanted](unsigned key) { return key == wanted; };
+        // Parts know only some bits of the key.
+        const SideKey all = (SideKey(1) << kSideKeyBits) - 1;
+        const SideKey mask = i % 4 ? random64() & random64() & all : all;
+        const auto is = [mask](SideKey wanted) {
+          return
+              [mask, wanted](SideKey key) { return !((key ^ wanted) & mask); };
         };
         const auto moved = is(side_key(child, true));
         const auto replied = is(side_key(child, false));
-        if (!any_key_after_move(mover, KeyMoves(p), moved) ||
-            !any_key_after_move(mover, KeyMoves(), moved) ||
-            !(replied(other) ||
-              any_key_after_captures(other, attacked_key(p), replied)) ||
-            !any_key_after_reply(other, replied)) {
+        const SideKey known = other & mask;
+        if (!any_key_after_move(p, mask, moved) ||
+            !any_key_after_move(mover, mask, moved) ||
+            !any_key_after_reply(other, attacked_key(p) & mask, replied) ||
+            !any_key_after_reply(known, known, replied)) {
           std::cerr << "unexpected key after " << move_to_uci(moves[i])
                     << " in game " << game << " ply " << ply << "\n";
           return 1;
@@ -62,13 +68,30 @@ int main(int argc, char **argv) {
   parse_fen(kStartPosFen, start, error);
   const auto parts = plan_parts(start, 13);
   for (int i = 0; i < 20000; ++i) {
-    const unsigned key = random() & ((1u << kSideKeyBits) - 1);
+    const SideKey key = random64() & ((SideKey(1) << kSideKeyBits) - 1);
     int owners = 0;
     for (const KeyCube &part : parts)
       owners += part.contains(key);
     if (owners != 1) {
       std::cerr << "key " << key << " has " << owners << " parts\n";
       return 1;
+    }
+  }
+  // Indices are unique and can be turned back into keys.
+  for (int i = 0; i < 100; ++i) {
+    SideKey mask = 0;
+    for (int bits = 0; bits < 12; ++bits)
+      mask |= SideKey(1) << random() % kSideKeyBits;
+    std::vector<unsigned> table(KeyIndex::size);
+    KeyIndex::fill(mask, table.data());
+    for (unsigned index = 0; index >> __builtin_popcountll(mask) == 0;
+         ++index) {
+      const SideKey key = KeyIndex::key(mask, index);
+      if (key & ~mask ||
+          KeyIndex::get(table.data(), key | (random64() & ~mask)) != index) {
+        std::cerr << "wrong index\n";
+        return 1;
+      }
     }
   }
   std::cout << checked << " moves, " << parts.size() << " parts\n";
