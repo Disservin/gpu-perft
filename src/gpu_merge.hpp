@@ -3,9 +3,8 @@
 // Kernels that merge equal positions and select or order them by hash.
 //
 // Total searches use the root field as the number of paths to a position.
-// Table slots hold the index of a representative in the low word and its path
-// count in the high word, so one atomic operation updates both. Positions are
-// never merged on a hash alone. If a count fills up, another slot takes over.
+// Positions are never merged on a hash alone. If a count fills up, another slot
+// takes over.
 
 #include <cuda/atomic>
 
@@ -42,6 +41,8 @@ __device__ __forceinline__ unsigned table_slot(Total hash, unsigned mask) {
 
 // Merging within one batch
 
+// Slots hold the index of a representative in the low word and its path count in
+// the high word, so one atomic operation updates both.
 __global__ void group_positions(const Position *input, unsigned n, Total *table,
                                 unsigned mask) {
   const unsigned i = global_index();
@@ -142,14 +143,20 @@ __global__ void order_groups(const Position *input, unsigned n,
 
 // Tables shared between batches
 
+// Slots hold the index of a representative plus one in the low word and other
+// bits of its hash in the high word. Most lookups of a different position then
+// end without reading its board. Path counts live in the boards, which a match
+// has to read anyway.
+//
 // The representatives in `dense` stay valid until the host drains the table. A
 // busy slot is skipped to avoid waiting on another lane of the same warp.
 __device__ __forceinline__ void insert_shared(const Position &p,
                                               Position *dense, Total *slots,
                                               unsigned mask, unsigned *used) {
   constexpr Total busy = 0xffffffffULL;
-  const Total weight = Total(p.root) << 32;
-  unsigned index = table_slot(position_hash(p), mask);
+  const Total hash = position_hash(p);
+  const unsigned tag = unsigned(hash >> 32);
+  unsigned index = table_slot(hash, mask);
   for (;; index = (index + 1) & mask) {
     cuda::atomic_ref<Total, cuda::thread_scope_device> slot(slots[index]);
     Total old = slot.load(cuda::memory_order_acquire);
@@ -157,15 +164,21 @@ __device__ __forceinline__ void insert_shared(const Position &p,
         slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
       const unsigned dst = atomicAdd(used, 1u);
       dense[dst] = p;
-      slot.store(weight | dst, cuda::memory_order_release);
+      slot.store(Total(tag) << 32 | (dst + 1), cuda::memory_order_release);
       return;
     }
-    if (old == busy || !p.same_board(dense[unsigned(old)]))
+    if (old == busy || unsigned(old >> 32) != tag)
       continue;
-    while (old <= ~Total(0) - weight) {
-      if (slot.compare_exchange_weak(old, old + weight,
-                                     cuda::memory_order_relaxed))
+    Position &match = dense[unsigned(old) - 1];
+    if (!p.same_board(match))
+      continue;
+    // If the count would overflow, another slot takes over.
+    unsigned paths = match.root;
+    while (paths <= ~0u - p.root) {
+      const unsigned seen = atomicCAS(&match.root, paths, paths + p.root);
+      if (seen == paths)
         return;
+      paths = seen;
     }
   }
 }
@@ -185,16 +198,6 @@ __global__ void __launch_bounds__(256, 2)
     if (!filter || range.contains(child))
       insert_shared(child, dense, slots, mask, used);
   });
-}
-
-// Moves the final path counts from the slots to the positions.
-__global__ void assign_weights(Position *dense, const Total *slots,
-                               unsigned count) {
-  const unsigned i = global_index();
-  if (i >= count)
-    return;
-  if (const Total slot = slots[i])
-    dense[unsigned(slot)].root = unsigned(slot >> 32);
 }
 
 } // namespace gpu_perft

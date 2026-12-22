@@ -472,10 +472,6 @@ private:
     SharedTable &shared = *table_at(depth);
     if (!shared.count)
       return;
-    const unsigned slots = shared.slots.size;
-    assign_weights<<<blocks_for(slots), kSimpleBlock>>>(
-        shared.dense.data, shared.slots.data, slots);
-    check_launch("assign leaf weights");
     if (!ws.queue) {
       count_leaves(shared.dense.data, shared.count, 2);
       return;
