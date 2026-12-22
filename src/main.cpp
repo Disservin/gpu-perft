@@ -35,6 +35,7 @@ Options:
   --materialize              Store boards instead of queueing moves
   --threads <n>              CUDA block size, 128 by default
   --stack-size <bytes>       CUDA stack size
+  --progress                 Print the running count every 5 seconds
   --timing                   Print the traversal time
   --help                     Print this text
 )";
@@ -76,6 +77,7 @@ Options parse_options(int argc, char **argv) {
       {"--no-packed", [&] { gpu.packed = false; }},
       {"--classic-count", [&] { gpu.fast_count = false; }},
       {"--materialize", [&] { gpu.materialize = true; }},
+      {"--progress", [&] { gpu.progress = true; }},
       {"--timing", [&] { gpu.timing = true; }},
       {"--help", [&] { options.help = true; }},
       {"-h", [&] { options.help = true; }},
@@ -110,6 +112,26 @@ Options parse_options(int argc, char **argv) {
   if (!options.help && options.depth < 0)
     throw UsageError("--depth is required");
   return options;
+}
+
+// Published counts from the start position, used only to show progress.
+double known_nodes(const std::string &fen, int depth) {
+  if (fen != kStartPosFen)
+    return 0;
+  switch (depth) {
+  case 9:
+    return 2439530234167.0;
+  case 10:
+    return 69352859712417.0;
+  case 11:
+    return 2097651003696806.0;
+  case 12:
+    return 62854969236701747.0;
+  case 13:
+    return 1981066775000396239.0;
+  default:
+    return 0;
+  }
 }
 
 // Accepts "all" or comma-separated device numbers. Empty selects device 0.
@@ -219,6 +241,8 @@ void run(int argc, char **argv) {
     throw std::invalid_argument("FEN parse error: " + error);
   if (config.use_gpu)
     prepare_devices(options.gpus, config.gpu);
+
+  config.gpu.expected_nodes = known_nodes(options.fen, options.depth);
 
   const auto start = std::chrono::steady_clock::now();
   const PerftResult result = run_perft(board, options.depth, config);
