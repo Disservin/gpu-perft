@@ -26,6 +26,9 @@ struct GpuConfig {
   LeafTables leaf_tables = LeafTables::Auto;
   int threads_per_block = 128;
   int stack_size_bytes = 0;
+  // Host memory for positions that do not fit on the GPUs, -1 for up to three
+  // quarters of what is available.
+  int host_memory_mib = -1;
   // CUDA device indices, empty for the first device. A repeated index starts
   // several workers on that device, which is useful for testing.
   std::vector<int> devices;

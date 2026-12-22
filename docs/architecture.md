@@ -147,6 +147,28 @@ are distinct. At depth 12, partitions by position hash finished 3.14 billion
 positions for each filled table at ply eight. Following the waiting side
 finishes 1.14 billion.
 
+### Device and host memory
+
+Hash tables stay in device memory. Random reads of host memory reached 51 million
+per second over PCIe 3.0 x16, against 8.5 billion on the RTX 4090. Sequential
+copies ran at 10 to 14 GB/s, which is enough to stream finished levels.
+
+The tables share one pool, used as a stack. Only one table is filled at a time.
+When it is full, its slots are released and the level below is searched to the
+end before it is filled again. Small levels stay in the pool. Larger ones move
+to the host and return in chunks of 2^20 positions. Parents of the last table are
+grouped on the device before the copy, since the host is only read in order.
+
+| Startpos D12, one or two runs | Time |
+| --- | ---: |
+| Separate tables, each allocated while the others stay | 430 s |
+| Shared pool, `--host-memory 0` | 238 s |
+| Shared pool and host memory | 168 s |
+
+The separate tables depended on how much memory was free. Rounding sizes to
+powers of two could leave the last table with only 2^24 positions, which then
+searched 29 billion positions at ply nine, of which 9.2 billion are distinct.
+
 ### Several GPUs
 
 With `--gpus`, one thread per device runs the same search. All devices repeat

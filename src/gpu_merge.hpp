@@ -141,6 +141,14 @@ __global__ void order_groups(const Position *input, unsigned n,
     order[atomicAdd(groups + waiting_group(input[i]), 1u)] = i;
 }
 
+// Copies the listed positions next to each other.
+__global__ void gather_positions(const Position *input, const unsigned *order,
+                                 unsigned n, Position *output) {
+  const unsigned i = global_index();
+  if (i < n)
+    output[i] = input[order[i]];
+}
+
 // Tables shared between batches
 
 // Slots hold the index of a representative plus one in the low word and other

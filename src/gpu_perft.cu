@@ -7,8 +7,11 @@
 #include <bit>
 #include <chrono>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -128,6 +131,8 @@ struct Share {
   HashRange range;
   // Workers on the same device divide its memory.
   unsigned per_device = 1;
+  // All workers divide the host memory.
+  unsigned workers = 1;
 };
 
 // Decides where workers divide the search.
@@ -149,65 +154,65 @@ Share divide(int depth, const GpuConfig &config, bool split) {
   return share;
 }
 
-// Shares equal positions between batches. The memory is allocated on first use
-// because reserving gigabytes takes longer than many searches.
+// Host memory that this process can use without swapping, 0 if unknown.
+size_t available_host_memory() {
+  size_t available = 0;
+  std::ifstream info("/proc/meminfo");
+  for (std::string line; std::getline(info, line);)
+    if (line.starts_with("MemAvailable:"))
+      available = std::stoull(line.substr(13)) * 1024;
+  // Containers often allow less than the machine has.
+  std::ifstream max_file("/sys/fs/cgroup/memory.max");
+  std::ifstream used_file("/sys/fs/cgroup/memory.current");
+  size_t max, used;
+  if (max_file >> max && used_file >> used)
+    available = std::min(available, max - std::min(max, used));
+  return available;
+}
+
+// One block of device memory handed out as a stack, so that every level of
+// tables can use whatever the levels above left over.
+struct Pool {
+  static constexpr size_t alignment = 256;
+  Buffer<unsigned char> memory;
+  size_t top = 0;
+
+  size_t left() const { return memory.size - top; }
+  template <class T> static constexpr size_t bytes(size_t n) {
+    return (n * sizeof(T) + alignment - 1) / alignment * alignment;
+  }
+  template <class T> T *take(size_t n) {
+    if (bytes<T>(n) > left())
+      throw std::runtime_error("insufficient memory for the shared tables");
+    T *const result = reinterpret_cast<T *>(memory.data + top);
+    top += bytes<T>(n);
+    return result;
+  }
+};
+
+// Shares equal positions between batches. Only one table is being filled at a
+// time. Before the level below starts, the finished positions of this one are
+// moved out of the way and its slots are given up.
 struct SharedTable {
-  unsigned maximum = 0;
-  unsigned per_device = 1;
-  unsigned limit = 0;
+  Position *dense = nullptr;
+  Total *slots = nullptr;
+  unsigned slot_count = 0;
+  unsigned limit = 0; // 0 while the table is not in use
   unsigned count = 0;
+  size_t base = 0; // where its memory starts in the pool
   // Parents expanded since the last reset, scaled by the partition kept.
   double parents = 0;
-  Buffer<Position> dense;
-  Buffer<Total> slots;
-  Buffer<unsigned> used;
+  // Positions moved to the host. Kept for the next time.
+  std::unique_ptr<Position[]> host;
+  size_t host_size = 0;
+};
 
-  // Leave memory for the CUDA runtime and other applications. `reserve`
-  // entries stay available for tables that have not been allocated yet, and
-  // `reusable` ones are released first.
-  static unsigned affordable(size_t wanted, unsigned per_device,
-                             size_t reserve = 0, size_t reusable = 0) {
-    constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
-    const size_t entries =
-        free_memory() / 4 * 3 / per_device / entry_bytes + reusable;
-    while (wanted && wanted + reserve > entries)
-      wanted /= 2;
-    return unsigned(wanted);
-  }
-
-  // Empties the table. It is first sized for the unique children of a complete
-  // level. If the level is only a part of the search, or an earlier guess was
-  // too small, take all.
-  void start(unsigned expected_parents, bool complete, unsigned batch,
-             size_t reserve) {
-    const size_t enough =
-        complete && !limit ? 16ull * expected_parents : maximum;
-    size_t wanted = std::max(batch, 1u << 20);
-    while (wanted < enough)
-      wanted *= 2;
-    wanted = std::min<size_t>(wanted, maximum);
-    const unsigned size = affordable(wanted, per_device, reserve, limit);
-    if (size > limit)
-      resize(size, batch);
-    else if (!limit)
-      throw std::runtime_error("insufficient memory for the leaf table");
-    clear(slots.data, slots.size, "clear leaf slots");
-    clear(used.data, 1, "clear leaf count");
-    count = 0;
-    parents = 0;
-  }
-
-  void resize(unsigned size, unsigned batch) {
-    if (size < batch)
-      throw std::runtime_error("insufficient memory for the leaf table");
-    dense.release();
-    slots.release();
-    limit = 0;
-    dense.allocate(size);
-    slots.allocate(2ull * size);
-    used.allocate(1);
-    limit = size;
-  }
+// Parents of a shared table, on the device or on the host.
+struct Parents {
+  const Position *data;
+  unsigned n;
+  // Parents of the last table are then already grouped by sort_parents.
+  bool on_host = false;
 };
 
 // Prints how much all workers have counted so far. Doubles are precise enough
@@ -276,10 +281,14 @@ struct Workspace {
   Buffer<Position> storage; // one batch of roots, then the levels below
   Buffer<Position> scratch;
   Buffer<Total> table;
-  Buffer<unsigned> order;
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
+  Pool pool;
+  size_t max_pool = 0;
+  size_t max_entries = 0;
+  size_t host_budget = 0;
+  Buffer<unsigned> used; // length of the table being filled
 
   Progress *progress = nullptr; // shared by all workers, null if disabled
   size_t worker = 0;
@@ -321,26 +330,35 @@ struct Workspace {
       table.allocate(2ull * capacity);
     }
     if (wants_tables(depth, config, split, queue))
-      plan_tables(depth, config.leaf_tables == LeafTables::On);
+      plan_tables(depth, config);
   }
 
-  void plan_tables(int depth, bool required) {
-    const unsigned wanted = 1u << (depth <= 7 ? 22 : depth == 8 ? 25 : 28);
-    const unsigned maximum =
-        SharedTable::affordable(std::max(capacity, wanted), share.per_device);
-    if (maximum < capacity) {
-      if (required)
+  // Bytes the shared tables may take now. Leaves memory for the CUDA runtime
+  // and other applications.
+  size_t affordable_pool() const {
+    return std::min(max_pool, free_memory() / 20 * 17 / share.per_device);
+  }
+
+  void plan_tables(int depth, const GpuConfig &config) {
+    max_entries = depth <= 7 ? 1u << 22 : depth == 8 ? 1u << 25 : 1u << 31;
+    max_entries = std::max<size_t>(max_entries, capacity);
+    max_pool = std::numeric_limits<size_t>::max();
+    const size_t bytes = affordable_pool();
+    constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
+    if (bytes / entry_bytes < capacity) {
+      if (config.leaf_tables == LeafTables::On)
         throw std::runtime_error("insufficient memory for --leaf-tt");
       return;
     }
     levels = wanted_levels(depth, queue);
-    while (levels > 1 && !SharedTable::affordable(1, share.per_device,
-                                                  size_t(levels) * capacity))
+    while (levels > 1 && bytes < size_t(levels) * capacity * entry_bytes)
       --levels;
-    for (SharedTable &shared : tables) {
-      shared.maximum = maximum;
-      shared.per_device = share.per_device;
-    }
+    if (levels > 1)
+      host_budget =
+          (config.host_memory_mib >= 0 ? size_t(config.host_memory_mib) << 20
+                                       : available_host_memory() / 4 * 3) /
+          share.workers;
+    used.allocate(1);
   }
 };
 
@@ -384,7 +402,7 @@ struct Search {
     else if (depth == 3 && ws.queue)
       count_queued(input, n);
     else if (table_at(depth))
-      collect_children(input, n, depth);
+      collect_children({input, n}, depth);
     // Avoid first expanding an entire oversized batch when no merging is
     // needed. The retry in expand_batch handles unusually high fanout.
     else if (!ws.cache && n > ws.capacity / 8)
@@ -396,10 +414,10 @@ struct Search {
       expand_batch(input, n, depth);
   }
 
-  // Searches what is left in the shared tables, from the top down.
+  // Searches what is left in the shared tables.
   void finish_tables() {
-    for (int level = ws.levels; level-- > 0;)
-      drain(collect_depth() + level);
+    if (ws.levels)
+      drain(collect_depth() + ws.levels - 1);
   }
 
 private:
@@ -536,33 +554,162 @@ private:
     return level >= 0 && level < ws.levels ? &ws.tables[level] : nullptr;
   }
 
-  void start_table(int depth, unsigned parents, bool whole) {
-    size_t reserve = 0;
-    for (int level = depth - collect_depth(); level-- > 0;)
-      reserve += ws.tables[level].limit ? 0 : ws.capacity;
-    table_at(depth)->start(parents, whole, ws.capacity, reserve);
+  // Largest table that fits into `bytes`, up to `wanted` entries. The number
+  // of slots is a power of two, the number of entries is not.
+  struct Shape {
+    unsigned entries = 0, slots = 0;
+  };
+  static Shape shape(size_t bytes, size_t wanted) {
+    Shape best;
+    for (size_t slots = 1u << 16; slots <= 1u << 31; slots *= 2) {
+      const size_t slot_bytes = Pool::bytes<Total>(slots) + Pool::alignment;
+      if (slot_bytes >= bytes)
+        break;
+      const size_t entries = std::min(
+          {(bytes - slot_bytes) / sizeof(Position), slots / 8 * 5, wanted});
+      if (entries > best.entries)
+        best = {unsigned(entries), unsigned(slots)};
+    }
+    return best;
   }
 
-  // Searches everything collected by the expansions at one depth.
+  // Finished levels up to this size stay on the device. Grouped parents make up
+  // for a somewhat smaller last table, so the level above it may take more
+  // before a trip through the host pays off.
+  size_t parked_entries(int level) const {
+    return ws.pool.memory.size / (level == 1 ? 4 : 16) / sizeof(Position);
+  }
+
+  size_t host_entries(int level) const {
+    size_t taken = 0;
+    for (int above = level + 1; above < ws.levels; ++above)
+      taken += ws.tables[above].host_size * sizeof(Position);
+    const size_t left = ws.host_budget - std::min(ws.host_budget, taken);
+    // Leave as much for the levels between this one and the last.
+    return left / (level > 1 ? 2 : 1) / sizeof(Position);
+  }
+
+  // Entries a level may collect before it has to be searched.
+  size_t max_table(int level) const {
+    if (!level)
+      return ws.max_entries;
+    // Without host memory everything has to stay on the device.
+    const size_t device = ws.pool.left() / 4 / sizeof(Position);
+    return std::min(ws.max_entries, std::max(device, host_entries(level)));
+  }
+
+  // The memory is allocated on first use because reserving gigabytes takes
+  // longer than many searches. A single table is first sized for the unique
+  // children of a complete level.
+  void allocate_pool(size_t entries) {
+    Pool &pool = ws.pool;
+    constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
+    const size_t wanted =
+        std::max<size_t>(entries, 1u << 20) * entry_bytes + 4 * Pool::alignment;
+    // Memory held now is released first.
+    const size_t bytes = ws.levels > 1
+                             ? ws.affordable_pool()
+                             : std::min(wanted, ws.affordable_pool() +
+                                                    pool.memory.size / 20 * 17);
+    if (bytes > pool.memory.size) {
+      pool.memory.allocate(bytes);
+      pool.top = 0;
+    }
+  }
+
+  // Empties the table. If the level is only a part of the search, or an earlier
+  // guess was too small, take all memory that is left.
+  void start_table(int depth, unsigned parents, bool whole) {
+    SharedTable &shared = *table_at(depth);
+    const bool first = !shared.limit;
+    size_t wanted = ws.max_entries;
+    if (whole && first)
+      wanted = std::min(wanted, std::bit_ceil(std::max<size_t>(16ull * parents,
+                                                               ws.capacity)));
+    if (ws.levels == 1 || !ws.pool.memory.size)
+      allocate_pool(wanted);
+    if (first)
+      shared.base = ws.pool.top;
+    ws.pool.top = shared.base;
+    const Shape size = shape(
+        ws.pool.left(), std::min(wanted, max_table(depth - collect_depth())));
+    if (size.entries < 1u << 16)
+      throw std::runtime_error("insufficient memory for the shared tables");
+    shared.limit = size.entries;
+    shared.slot_count = size.slots;
+    shared.dense = ws.pool.take<Position>(size.entries);
+    shared.slots = ws.pool.take<Total>(size.slots);
+    clear(shared.slots, size.slots, "clear shared slots");
+    clear(ws.used.data, 1, "clear shared count");
+    shared.count = 0;
+    shared.parents = 0;
+  }
+
+  // Searches everything collected by the expansions at one depth, down to the
+  // leaves. The tables below are empty before and after.
   void drain(int depth) {
     SharedTable &shared = *table_at(depth);
     if (!shared.count)
       return;
-    if (!ws.queue) {
-      count_leaves(shared.dense.data, shared.count, 2);
-      return;
-    }
     Search next = *this;
     // The table already left out what belongs to other workers.
     if (depth - 1 == share_depth)
       next.share_depth = -1;
-    next.visit(shared.dense.data, shared.count, depth - 1);
+    if (depth == collect_depth()) {
+      if (ws.queue)
+        next.visit(shared.dense, shared.count, depth - 1);
+      else
+        count_leaves(shared.dense, shared.count, 2);
+      return;
+    }
+    const Parents parents = move_out(depth);
+    next.collect_children(parents, depth - 1);
+    next.drain(depth - 1);
+    SharedTable &below = *table_at(depth - 1);
+    below.limit = below.count = 0;
   }
 
-  // Lists the parents group by group.
-  void sort_parents(const Position *input, unsigned n) {
-    if (ws.order.size < n)
-      ws.order.allocate(n);
+  // Frees device memory for the level below, first the slots and then the
+  // positions if there are many.
+  Parents move_out(int depth) {
+    SharedTable &shared = *table_at(depth);
+    Pool &pool = ws.pool;
+    const unsigned n = shared.count;
+    pool.top = shared.base + Pool::bytes<Position>(n);
+    const int level = depth - collect_depth();
+    if (n <= parked_entries(level) || n > host_entries(level))
+      return {shared.dense, n};
+
+    if (shared.host_size < n) {
+      shared.host.reset();
+      shared.host_size = 0;
+      shared.host = std::make_unique_for_overwrite<Position[]>(n);
+      shared.host_size = n;
+    }
+    // Group the parents of the last table now, since reading them from the host
+    // is only fast in order.
+    if (depth - 1 == collect_depth()) {
+      const unsigned *order = sort_parents(shared.dense, n);
+      const unsigned size =
+          std::min<size_t>(1u << 22, pool.left() / sizeof(Position) - 8);
+      Position *const staging = pool.take<Position>(size);
+      for (unsigned done = 0; done < n;) {
+        const unsigned chunk = std::min(size, n - done);
+        gather_positions<<<blocks_for(chunk), kSimpleBlock>>>(
+            shared.dense, order + done, chunk, staging);
+        check_launch("gather parents");
+        download(shared.host.get() + done, staging, chunk, "save positions");
+        done += chunk;
+      }
+    } else
+      download(shared.host.get(), shared.dense, n, "save positions");
+    pool.top = shared.base;
+    return {shared.host.get(), n, true};
+  }
+
+  // Lists the parents group by group. The list is taken from the pool.
+  const unsigned *sort_parents(const Position *input, unsigned n) {
+    unsigned *const order = ws.pool.take<unsigned>(n);
     Buffer<unsigned> groups(kGroups);
     std::vector<unsigned> first(kGroups);
     clear(groups.data, kGroups, "clear groups");
@@ -571,32 +718,39 @@ private:
     download(first.data(), groups.data, kGroups, "read group sizes");
     std::exclusive_scan(first.begin(), first.end(), first.begin(), 0u);
     upload(groups.data, first.data(), kGroups, "write group offsets");
-    order_groups<<<blocks_for(n), kSimpleBlock>>>(input, n, groups.data,
-                                                  ws.order.data);
+    order_groups<<<blocks_for(n), kSimpleBlock>>>(input, n, groups.data, order);
     check_launch("order parents");
+    return order;
   }
 
   // Expands parents into the shared table of this level. If their children are
   // likely to overflow it, the last level takes the parents in groups with few
   // common children. Levels above sweep the parents once per partition, chosen
   // so that the level below can group them in turn.
-  void collect_children(const Position *input, unsigned n, int depth) {
+  void collect_children(const Parents &input, int depth) {
     constexpr double max_partitions = 64;
+    constexpr unsigned staged = 1u << 20;
     SharedTable &shared = *table_at(depth);
+    const unsigned n = input.n;
     const HashRange range =
         depth - 1 == share_depth ? ws.share.range : HashRange{};
     const double kept = range.fraction();
 
+    // Whatever this level needs besides its table goes below it in the pool.
+    // The highest level never needs anything.
+    Position *const staging =
+        input.on_host ? ws.pool.take<Position>(std::min(staged, n)) : nullptr;
     unsigned parts = 1;
     const unsigned *order = nullptr;
     const SharedTable *above = table_at(depth + 1);
     if (above && above->parents) {
       // Successive levels grow at similar rates.
       const double expected = 1.2 * above->count / above->parents * n * kept;
-      const unsigned limit = shared.limit ? shared.limit : shared.maximum;
+      const double limit =
+          shape(ws.pool.left(), max_table(depth - collect_depth())).entries;
       if (expected > limit && depth == collect_depth()) {
-        sort_parents(input, n);
-        order = ws.order.data;
+        if (!input.on_host)
+          order = sort_parents(input.data, n);
       } else if (expected > limit)
         parts = unsigned(std::min(max_partitions, expected / limit + 1));
     }
@@ -611,24 +765,31 @@ private:
       const HashRange wanted = range.part(part, parts);
       if (parts > 1 && shared.count)
         flush();
+      unsigned stage_begin = 0, stage_end = 0;
       for (unsigned done = 0; done < n;) {
         // No chunk can overflow the table, even at maximum fanout. Chunks
         // shrink as it fills up.
         const unsigned room = shared.limit - shared.count;
-        if (room < shared.limit / 32) {
+        if (room < std::max(shared.limit / 32, unsigned(kMaxMoves))) {
           complete = false;
           flush();
           continue;
         }
-        const unsigned chunk =
-            std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
+        if (staging && done == stage_end) {
+          stage_begin = done;
+          stage_end = done + std::min(staged, n - done);
+          upload(staging, input.data + done, stage_end - done,
+                 "load positions");
+        }
+        const unsigned chunk = std::min({(staging ? stage_end : n) - done,
+                                         1u << 17, room / unsigned(kMaxMoves)});
         expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                       ws.threads * MoveWindow::bytes_per_thread>>>(
-            input, order, done, chunk, shared.dense.data, shared.slots.data,
-            unsigned(shared.slots.size - 1), shared.used.data,
+            staging ? staging : input.data, order, done - stage_begin, chunk,
+            shared.dense, shared.slots, shared.slot_count - 1, ws.used.data,
             !wanted.everything(), wanted);
         check_launch("collect shared positions");
-        shared.count = read(shared.used.data, "read shared position count");
+        shared.count = read(ws.used.data, "read shared position count");
         shared.parents += chunk * kept / parts;
         done += chunk;
         poll_progress();
@@ -642,8 +803,7 @@ private:
 std::vector<NodeCount> search(const std::vector<Board> &boards, int depth,
                               const GpuConfig &config, bool split,
                               const Share &share = {},
-                              Progress *progress = nullptr,
-                              size_t worker = 0) {
+                              Progress *progress = nullptr, size_t worker = 0) {
   if (split && boards.size() > 0xffffffffu)
     throw std::overflow_error("too many roots");
   if (config.stack_size_bytes > 0)
@@ -699,8 +859,7 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     return std::vector<NodeCount>(split ? boards.size() : 1,
                                   split ? 1 : boards.size());
   const auto &devices = config.devices;
-  Progress progress(std::max<size_t>(devices.size(), 1),
-                    config.expected_nodes);
+  Progress progress(std::max<size_t>(devices.size(), 1), config.expected_nodes);
   Progress *const reporter = config.progress ? &progress : nullptr;
   // Searches this shallow finish before a second device has started.
   if (devices.size() < 2 || depth < 4) {
@@ -730,6 +889,7 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
     share.range.last = i + 1 == devices.size()
                            ? HashRange::end
                            : unsigned(done / speed * HashRange::end);
+    share.workers = devices.size();
     share.per_device = std::count(devices.begin(), devices.end(), devices[i]);
     workers.emplace_back([&, i, share] {
       try {

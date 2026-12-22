@@ -94,6 +94,9 @@ if(BUILD_TESTING)
   set(workers --startpos --gpus 0,0,0)
   add_perft_test(multi_gpu_cached ${start9} ${workers} --depth 9)
   add_perft_test(multi_gpu_partitioned ${start10} ${workers} --depth 10)
+  # Small shares of the device move whole levels to host memory.
+  add_perft_test(multi_gpu_host_memory 2097651003696806
+    --startpos --gpus 0,0,0,0 --depth 11)
   add_perft_test(multi_gpu_uncached ${start8} ${workers} --depth 8 --no-cache)
   add_perft_test(multi_gpu_split ${start7} ${workers} --depth 7 --split)
 endif()

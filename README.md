@@ -156,10 +156,16 @@ overflowing weight can create another representative for the same position.
 All representatives contribute to the total. A table drains before another
 batch could exceed its capacity and at search completion.
 
-Tables are allocated on first use and sized from the search. Each may take up
-to 224 MiB through depth 7, 1.75 GiB at depth 8 and 14 GiB beyond. Depth 10 uses
-two tables, depth 11 three and greater depths four. Allocations shrink according to
-available memory. No results persist between runs.
+Tables are allocated on first use and sized from the search. They may take up
+to 224 MiB through depth 7, 1.75 GiB at depth 8 and 85% of the free device
+memory beyond. Depth 10 uses two tables, depth 11 three and greater depths four.
+They take turns using the same memory. No results persist between runs.
+
+From about depth 12, large finished tables move to host memory so that the next
+one can use nearly the whole GPU. By default this takes up to three quarters of
+the available host memory. `--host-memory <MiB>` sets another limit and
+`--host-memory 0` keeps everything on the GPU. Startpos depth 12 took 168 s with
+about 14 GiB of host memory allowed and 238 s without on an RTX 4090 with PCIe 3.0 x16.
 
 ```bash
 python3 scripts/bench_reference.py

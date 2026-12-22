@@ -35,6 +35,7 @@ Options:
   --materialize              Store boards instead of queueing moves
   --threads <n>              CUDA block size, 128 by default
   --stack-size <bytes>       CUDA stack size
+  --host-memory <MiB>        Limit for positions moved off the GPUs, 0 for none
   --progress                 Print the running count every 5 seconds
   --timing                   Print the traversal time
   --help                     Print this text
@@ -92,6 +93,7 @@ Options parse_options(int argc, char **argv) {
       {"--launch-depth", &config.launch_depth},
       {"--threads", &gpu.threads_per_block},
       {"--stack-size", &gpu.stack_size_bytes},
+      {"--host-memory", &gpu.host_memory_mib},
   };
 
   for (int i = 1; i < argc && !options.help; ++i) {
