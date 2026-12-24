@@ -246,6 +246,22 @@ continues with the newest commit of its branch.
 The machine needs `nvcc`, for example from an `nvidia/cuda` devel image. The script
 never stops a machine, so destroy it when the job is finished.
 
+[vast_run.py](scripts/vast_run.py) does all of this for the 16 slices of depth 16 on
+[Vast.ai](https://vast.ai). It rents interruptible RTX 5090 machines for at most the
+given dollars per GPU and hour, including storage but not traffic, and runs one
+unfinished slice on each:
+
+```bash
+scripts/vast_run.py --max-price 0.35 --dry-run
+scripts/vast_run.py --max-price 0.35 --max-instances 4 --min-gpus 4
+```
+
+The first command only shows the offers. The script waits if nothing is cheap enough,
+replaces lost machines and destroys those it no longer needs. Ctrl-C destroys all of
+them. If the script is killed, they keep running until it is started again. It needs
+the `vastai` command with an API key, and an ssh key that is registered there. Slices
+that `remote_run.py` is watching are skipped.
+
 Run the GPU regression tests for totals and split mode with
 
 ```bash
