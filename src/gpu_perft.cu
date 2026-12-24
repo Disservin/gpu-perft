@@ -229,6 +229,7 @@ struct SharedTable {
   // For --timing
   double searched = 0;
   int fills = 0;
+  double seconds = 0;
   Buffer<CompactPosition> dense;
   Buffer<Total> slots;
   Buffer<unsigned> used;
@@ -346,6 +347,9 @@ struct Workspace {
   // Tables of planned parts take over the memory of levels that are finished.
   // Then some of them must not overflow.
   bool overlapping = false;
+  // Which positions to keep with 4 and with 6 plies left. Only parts that the
+  // plan cannot divide any further are searched in several ranges.
+  HashRange keep_four, keep_six;
 
   Progress *progress = nullptr; // shared by all workers, null if disabled
   size_t worker = 0;
@@ -406,6 +410,7 @@ struct Workspace {
     for (SharedTable &shared : tables) {
       shared.forget();
       shared.searched = 0;
+      shared.seconds = 0;
       shared.fills = 0;
       shared.partitioned = false;
     }
@@ -419,7 +424,7 @@ struct Workspace {
       out << "  " << i + 3
           << " plies left: " << tables[i].searched + tables[i].count
           << " positions, " << tables[i].fills << " fills of "
-          << tables[i].limit << "\n";
+          << tables[i].limit << ", " << tables[i].seconds << " s\n";
   }
 
   // Limits the next search to one part of a plan.
@@ -537,7 +542,8 @@ struct Workspace {
 
 // A planned part does not fit into overlapping tables.
 struct TableOverflow {
-  int depth; // plies left in the table that is full
+  int depth;       // plies left in the table that is full
+  double expanded; // fraction of the parents that did fit
 };
 
 // Traverses the tree depth first in batches. Copies continue one level deeper.
@@ -833,7 +839,7 @@ private:
       const unsigned room = shared.limit - shared.count;
       if (room < shared.limit / 32) {
         if (ws.overlapping && !may_overflow(depth))
-          throw TableOverflow{depth - 1};
+          throw TableOverflow{depth - 1, double(done) / n};
         complete = false;
         drain(depth);
         start_table(depth, n, false);
@@ -841,6 +847,7 @@ private:
       }
       const unsigned chunk =
           std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
+      const auto begin = std::chrono::steady_clock::now();
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
           input, order, done, chunk, shared.dense.data, shared.slots.data,
@@ -848,6 +855,9 @@ private:
           ws.filter(depth - 1));
       check_launch("collect shared positions");
       shared.count = read(shared.used.data, "read shared position count");
+      shared.seconds += std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - begin)
+                            .count();
       shared.parents += chunk * kept;
       done += chunk;
       poll_progress();
@@ -866,12 +876,15 @@ private:
   template <class Input>
   void collect_planned(Input input, unsigned n, int depth) {
     SharedTable &shared = *table_at(depth);
+    const HashRange wanted = depth == 5   ? ws.keep_four
+                             : depth == 7 ? ws.keep_six
+                                          : HashRange{};
     if (!shared.started)
       start_table(depth, n, complete);
     const double expected = shared.growth * n;
     if ((ws.overlapping && !may_overflow(depth)) ||
         shared.count + expected < 0.8 * shared.limit) {
-      insert_children(input, nullptr, n, depth, {}, {}, 1);
+      insert_children(input, nullptr, n, depth, wanted, {}, 1);
       return;
     }
     // Positions per unit of the hash
@@ -888,7 +901,8 @@ private:
       range.first = first;
       range.last = first + size;
       const double before = shared.searched;
-      insert_children(input, nullptr, n, depth, {}, range, range.fraction());
+      insert_children(input, nullptr, n, depth, wanted, range,
+                      range.fraction());
       density = (shared.searched - before + shared.count) / size;
       density = std::max(density, 1e-3);
       first += size;
@@ -985,13 +999,14 @@ private:
   NodeCount run_part(const std::vector<Board> &boards, const KeyCube &cube,
                      double six = Workspace::kSix) {
     ws.select_part(cube, config.timing);
+    ws.keep_four = ws.keep_six = {};
+    TableOverflow full{};
     for (;;) {
       ws.overlap_tables(true, six);
       try {
         return search(boards).front();
-      } catch (const TableOverflow &full) {
-        if (config.timing)
-          std::cerr << "table with " << full.depth << " plies left is full\n";
+      } catch (const TableOverflow &overflow) {
+        full = overflow;
         if (full.depth != 6 || six == Workspace::kLargeSix)
           break;
         six = Workspace::kLargeSix;
@@ -1006,8 +1021,36 @@ private:
     }
     if (ws.progress)
       ws.progress->add_oversized();
-    ws.overlap_tables(false);
-    return search(boards).front();
+    return run_ranges(boards, six, full);
+  }
+
+  // Searches a part in ranges of the hash of the side that has just moved.
+  // Ranges with 4 plies left repeat only the levels above. Those with 6 plies
+  // left also repeat many positions below, but still far fewer than separate
+  // tables, which remain for devices with little memory.
+  NodeCount run_ranges(const std::vector<Board> &boards, double six,
+                       const TableOverflow &full) {
+    HashRange &kept = full.depth == 6 ? ws.keep_six : ws.keep_four;
+    const HashRange whole = kept;
+    const unsigned pieces =
+        unsigned(std::clamp(1.1 / std::max(full.expanded, 1e-3), 2.0, 16.0));
+    if (whole.last - whole.first < 256) {
+      ws.overlap_tables(false);
+      const NodeCount nodes = search(boards).front();
+      ws.overlap_tables(true, six);
+      return nodes;
+    }
+    NodeCount total = 0;
+    for (unsigned i = 0; i < pieces; ++i) {
+      kept = whole.part(i, pieces);
+      try {
+        add_nodes(total, search(boards).front());
+      } catch (const TableOverflow &again) {
+        add_nodes(total, run_ranges(boards, six, again));
+      }
+    }
+    kept = whole;
+    return total;
   }
 
   std::vector<NodeCount> search(const std::vector<Board> &boards) {
@@ -1031,7 +1074,16 @@ private:
       upload(ws.storage.roots.data, roots.data(), n, "upload root counts");
       traversal.visit(ws.storage.view(), n, depth);
     }
-    traversal.finish_tables();
+    try {
+      traversal.finish_tables();
+    } catch (const TableOverflow &full) {
+      if (config.timing) {
+        std::cerr << "table with " << full.depth << " plies left is full after "
+                  << 100 * full.expanded << "%\n";
+        ws.describe(std::cerr);
+      }
+      throw;
+    }
 
     std::vector<Total> words(ws.totals.size);
     download(words.data(), ws.totals.data, words.size(), "download totals");

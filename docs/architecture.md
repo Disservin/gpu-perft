@@ -231,10 +231,18 @@ plies left is swept once per hash range if it does not fit. If the table with si
 plies left overflows, the part is repeated with a larger one that takes memory from
 the level below. If that is not enough either, or with four plies left, the part is
 [divided](../src/parts.cpp) by another bit of the key and the counts of both halves
-are added. This does not change the plan. Separate tables are the last resort for
-parts with 28 bits or a single key. Startpos depth 16 has parts with many times more
-positions in the upper levels. Part 5 took 215 s with separate tables on an RTX 4090
-and takes 120 s in halves, of which failed attempts are a large share.
+are added. This does not change the plan. Parts with 28 bits or a single key cannot
+be divided like that. They are searched in ranges of the hash of the side that has
+just moved, at the level that overflowed. With four plies left only the levels above
+are repeated. Separate tables remain for ranges that are still too large.
+
+| Startpos D16 on an RTX 4090 | Separate tables | Now |
+| --- | ---: | ---: |
+| Part 5, divided by key | 215 s | 120 s |
+| Part 7, two hash ranges | over 16 min | 85 s |
+
+`--timing` prints the time spent on filling each table. In deep searches the levels
+above the division take much of it.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |
