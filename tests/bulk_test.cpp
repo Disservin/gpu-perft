@@ -1,4 +1,5 @@
-// Compares the leaf counters against ordinary move generation on random games.
+// Compares the leaf counters against ordinary move generation on random games,
+// and checks that boards survive packing.
 #include "chess.hpp"
 #include "chess_bulk.hpp"
 #include <cstdio>
@@ -80,6 +81,11 @@ int main(int argc, char **argv) {
         if (p.state & 1)
           p = p.reverse();
         ++positions;
+        const Position copy = PackedBoard::pack(p).unpack(p.root);
+        if (!copy.same_board(p) || copy.root != p.root) {
+          std::printf("packing changes %s\n", board_to_fen(board).c_str());
+          return 1;
+        }
         int expected = 0;
         for (int i = 0; i < n; ++i)
           expected += count_legal_moves(make_move(board, moves[i]));

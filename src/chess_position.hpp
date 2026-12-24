@@ -1,10 +1,13 @@
 #pragma once
 
+#include <cstddef>
+
 #include "chess_movegen.hpp"
 
 namespace gpu_perft {
 
-// A packed board. Three planes hold piece codes 1 to 6 in binary.
+// A board as the kernels work on it. Three planes hold piece codes 1 to 6 in
+// binary. Memory holds a PackedBoard instead.
 struct Position {
   Bitboard a, b, c, white;
   // Side to move, four castling rights, then the en passant square plus one.
@@ -121,7 +124,63 @@ struct Position {
     return advance(m).reverse();
   }
 };
-static_assert(sizeof(Position) == 40);
+
+// A board in memory, with White to move. It fits into one 32-byte sector.
+//
+// Codes that no piece uses hold the state. A rook that may still castle has
+// code 7, and an empty square is white if a pawn can capture there en passant.
+// Equal boards have equal words.
+struct alignas(32) PackedBoard {
+  Bitboard a, b, c, white;
+
+  GPU_PERFT_HD_INLINE static PackedBoard pack(const Position &p) {
+    const unsigned rights = p.rights();
+    const Bitboard rooks = (rights & CastleWhiteKing ? bit(SQ_H1) : 0) |
+                           (rights & CastleWhiteQueen ? bit(SQ_A1) : 0) |
+                           (rights & CastleBlackKing ? bit(SQ_H8) : 0) |
+                           (rights & CastleBlackQueen ? bit(SQ_A8) : 0);
+    const int ep = p.ep_square();
+    return {p.a | rooks, p.b | rooks, p.c,
+            p.white | (ep != kNoSquare ? bit(ep) : 0)};
+  }
+
+  GPU_PERFT_HD_INLINE Position unpack(unsigned root) const {
+    const Bitboard rooks = a & b & c, all = a | b | c, ep = white & ~all;
+    const unsigned rights = (rooks & bit(SQ_H1) ? CastleWhiteKing : 0) |
+                            (rooks & bit(SQ_A1) ? CastleWhiteQueen : 0) |
+                            (rooks & bit(SQ_H8) ? CastleBlackKing : 0) |
+                            (rooks & bit(SQ_A8) ? CastleBlackQueen : 0);
+    const unsigned square = ep ? unsigned(first_square(ep)) + 1 : 0;
+    return {a ^ rooks, b ^ rooks, c, white & all, (rights << 1) | (square << 5),
+            root};
+  }
+
+  GPU_PERFT_HD_INLINE bool operator==(const PackedBoard &o) const {
+    return a == o.a && b == o.b && c == o.c && white == o.white;
+  }
+};
+static_assert(sizeof(PackedBoard) == 32);
+
+// An array of positions in memory. Path counts, or root indices in split
+// searches, are kept apart from the boards.
+struct Positions {
+  PackedBoard *boards = nullptr;
+  unsigned *roots = nullptr;
+
+  // Memory for each position
+  static constexpr unsigned bytes = sizeof(PackedBoard) + sizeof(unsigned);
+
+  GPU_PERFT_HD_INLINE Position get(std::size_t i) const {
+    return boards[i].unpack(roots[i]);
+  }
+  GPU_PERFT_HD_INLINE void set(std::size_t i, const Position &p) const {
+    boards[i] = PackedBoard::pack(p);
+    roots[i] = p.root;
+  }
+  GPU_PERFT_HD_INLINE Positions operator+(std::size_t n) const {
+    return {boards + n, roots + n};
+  }
+};
 
 // Piece sets of both colors, read from the planes. Queens slide both ways.
 struct PieceSets {

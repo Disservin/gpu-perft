@@ -94,12 +94,13 @@ __global__ void select_predecessors(KeyFilter filter, unsigned *keys,
 
 // Slots hold the index of a representative in the low word and its path count
 // in the high word, so one atomic operation updates both.
-__global__ void group_positions(const Position *input, unsigned n, Total *table,
+__global__ void group_positions(Positions input, unsigned n, Total *table,
                                 unsigned mask, KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
     return;
-  const Position p = input[i];
+  const PackedBoard board = input.boards[i];
+  const Position p = board.unpack(input.roots[i]);
   if (!filter.contains(p))
     return;
   const Total weight = Total(p.root) << 32;
@@ -108,7 +109,7 @@ __global__ void group_positions(const Position *input, unsigned n, Total *table,
     Total old = atomicCAS(table + slot, 0ULL, weight | i);
     if (!old)
       return;
-    if (!p.same_board(input[unsigned(old)]))
+    if (!(board == input.boards[unsigned(old)]))
       continue;
     while (old <= ~Total(0) - weight) {
       const Total seen = atomicCAS(table + slot, old, old + weight);
@@ -119,16 +120,16 @@ __global__ void group_positions(const Position *input, unsigned n, Total *table,
   }
 }
 
-__global__ void compact_positions(const Position *input, Position *output,
+__global__ void compact_positions(Positions input, Positions output,
                                   const Total *table, unsigned slots,
                                   unsigned *size) {
   const unsigned i = global_index();
   if (i >= slots || !table[i])
     return;
   const Total entry = table[i];
-  Position p = input[unsigned(entry)];
-  p.root = unsigned(entry >> 32);
-  output[atomicAdd(size, 1u)] = p;
+  const unsigned dst = atomicAdd(size, 1u);
+  output.boards[dst] = input.boards[unsigned(entry)];
+  output.roots[dst] = unsigned(entry >> 32);
 }
 
 // Selection by hash
@@ -157,15 +158,14 @@ struct HashRange {
   }
 };
 
-__global__ void select_positions(const Position *input, unsigned n,
-                                 Position *output, unsigned *size,
-                                 HashRange range) {
+__global__ void select_positions(Positions input, unsigned n, Positions output,
+                                 unsigned *size, HashRange range) {
   const unsigned i = global_index();
   if (i >= n)
     return;
-  const Position p = input[i];
+  const Position p = input.get(i);
   if (range.contains(p))
-    output[atomicAdd(size, 1u)] = p;
+    output.set(atomicAdd(size, 1u), p);
 }
 
 // Ordering parents by group
@@ -179,34 +179,34 @@ __device__ __forceinline__ unsigned waiting_group(const Position &p) {
   return (high << 6) | (unsigned(waiting_hash(p)) & 63);
 }
 
-__global__ void count_groups(const Position *input, unsigned n,
-                             unsigned *groups) {
+__global__ void count_groups(Positions input, unsigned n, unsigned *groups) {
   const unsigned i = global_index();
   if (i < n)
-    atomicAdd(groups + waiting_group(input[i]), 1u);
+    atomicAdd(groups + waiting_group(input.get(i)), 1u);
 }
 
 // `groups` holds the first free place of each group.
-__global__ void order_groups(const Position *input, unsigned n,
-                             unsigned *groups, unsigned *order) {
+__global__ void order_groups(Positions input, unsigned n, unsigned *groups,
+                             unsigned *order) {
   const unsigned i = global_index();
   if (i < n)
-    order[atomicAdd(groups + waiting_group(input[i]), 1u)] = i;
+    order[atomicAdd(groups + waiting_group(input.get(i)), 1u)] = i;
 }
 
 // Tables shared between batches
 
 // Slots hold the index of a representative plus one in the low word and other
 // bits of its hash in the high word. Most lookups of a different position then
-// end without reading its board. Path counts live in the boards, which a match
-// has to read anyway.
+// end without reading its board. Path counts live next to the boards in an
+// array of their own.
 //
 // The representatives in `dense` stay valid until the host drains the table. A
 // busy slot is skipped to avoid waiting on another lane of the same warp.
 __device__ __forceinline__ void insert_shared(const Position &p,
-                                              Position *dense, Total *slots,
+                                              Positions dense, Total *slots,
                                               unsigned size, unsigned *used) {
   constexpr Total busy = 0xffffffffULL;
+  const PackedBoard board = PackedBoard::pack(p);
   const Total hash = position_hash(p);
   const unsigned tag = unsigned(hash >> 32);
   // Scales the hash to a table of any size.
@@ -217,19 +217,21 @@ __device__ __forceinline__ void insert_shared(const Position &p,
     if (!old &&
         slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
       const unsigned dst = atomicAdd(used, 1u);
-      dense[dst] = p;
+      dense.boards[dst] = board;
+      dense.roots[dst] = p.root;
       slot.store(Total(tag) << 32 | (dst + 1), cuda::memory_order_release);
       return;
     }
     if (old == busy || unsigned(old >> 32) != tag)
       continue;
-    Position &match = dense[unsigned(old) - 1];
-    if (!p.same_board(match))
+    const unsigned match = unsigned(old) - 1;
+    if (!(board == dense.boards[match]))
       continue;
     // If the count would overflow, another slot takes over.
-    unsigned paths = match.root;
+    unsigned &count = dense.roots[match];
+    unsigned paths = count;
     while (paths <= ~0u - p.root) {
-      const unsigned seen = atomicCAS(&match.root, paths, paths + p.root);
+      const unsigned seen = atomicCAS(&count, paths, paths + p.root);
       if (seen == paths)
         return;
       paths = seen;
@@ -240,14 +242,14 @@ __device__ __forceinline__ void insert_shared(const Position &p,
 // Expands parents straight into a shared table, keeping children in a range.
 // `order` may be null.
 __global__ void __launch_bounds__(256, 2)
-    expand_into(const Position *input, const unsigned *order, unsigned first,
-                unsigned n, Position *dense, Total *slots, unsigned size,
+    expand_into(Positions input, const unsigned *order, unsigned first,
+                unsigned n, Positions dense, Total *slots, unsigned size,
                 unsigned *used, HashRange range, KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
     return;
   extern __shared__ unsigned pool[];
-  const Position p = input[order ? order[first + i] : first + i];
+  const Position p = input.get(order ? order[first + i] : first + i);
   const bool everything = range.everything();
   for_each_child(p, pool, [&](const Position &child) {
     if ((everything || range.contains(child)) && filter.contains(child))

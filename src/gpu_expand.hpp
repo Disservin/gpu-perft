@@ -141,16 +141,16 @@ struct QueuedMove {
   }
 };
 
-// Every lane takes part, including padding lanes in the last warp.
-__global__ void expand_standard(const Position *input, unsigned n,
-                                Position *output, unsigned capacity,
-                                unsigned *size) {
+// Boards in memory have White to move, so children are mirrored. Every lane
+// takes part, including padding lanes in the last warp.
+__global__ void expand_standard(Positions input, unsigned n, Positions output,
+                                unsigned capacity, unsigned *size) {
   const unsigned i = global_index();
   Move moves[kMaxMoves];
   Board board;
   unsigned count = 0, root = 0;
   if (i < n) {
-    const Position p = input[i];
+    const Position p = input.get(i);
     root = p.root;
     board = p.unpack();
     count = generate_legal_moves(board, moves);
@@ -159,14 +159,15 @@ __global__ void expand_standard(const Position *input, unsigned n,
   if (!fits)
     return;
   for (unsigned j = 0; j < count; ++j)
-    output[first + j] = Position::pack(make_move(board, moves[j]), root);
+    output.set(first + j,
+               Position::pack(make_move(board, moves[j]), root).reverse());
 }
 
-// Writes child positions, or queued moves if `Output` is an integer. Every lane
-// takes part, including padding lanes in the last warp.
+// Writes child positions, or queued moves if `Output` points to integers. Every
+// lane takes part, including padding lanes in the last warp.
 template <class Output>
 __global__ void __launch_bounds__(256, 2)
-    expand(const Position *input, unsigned n, Output *output, unsigned capacity,
+    expand(Positions input, unsigned n, Output output, unsigned capacity,
            unsigned *size) {
   const unsigned i = global_index();
   extern __shared__ unsigned pool[];
@@ -174,7 +175,7 @@ __global__ void __launch_bounds__(256, 2)
   Position p{};
   unsigned count = 0;
   if (i < n) {
-    p = input[i];
+    p = input.get(i);
     count = moves.fill(p);
   }
   const auto [first, fits] = reserve(count, capacity, size);
@@ -185,10 +186,10 @@ __global__ void __launch_bounds__(256, 2)
       moves.first = j;
       moves.fill(p);
     }
-    if constexpr (std::is_same_v<Output, unsigned>)
+    if constexpr (std::is_same_v<Output, unsigned *>)
       output[first + j] = QueuedMove::pack(i, moves.get(j));
     else
-      output[first + j] = p.child(moves.get(j));
+      output.set(first + j, p.child(moves.get(j)));
   }
 }
 

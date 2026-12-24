@@ -113,7 +113,7 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
 // batches multiply each count by the paths reaching its parent.
 template <bool Weighted>
 __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
-    finish_moves(const Position *parents, const unsigned *moves,
+    finish_moves(Positions parents, const unsigned *moves,
                  const unsigned *length, Total *totals, unsigned *overflow) {
   const unsigned n = *length, lane = lane_index();
   Total value = 0;
@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
     Position p{};
     if (i < n) {
       const QueuedMove queued{moves[i]};
-      p = parents[queued.parent()].child(queued.move());
+      p = parents.get(queued.parent()).child(queued.move());
     }
     value += count_two_plies_bulk<Weighted, true>(p, i < n);
     // One round adds less than 2^53 per lane. Leave room to sum the warp.
@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
 }
 
 enum class LeafCounter {
-  Standard, // positions keep their colors and use make_move()
+  Standard, // boards keep their colors and use make_move()
   Classic,  // packed positions, every child is made
   Bulk,     // packed positions, regular moves are counted in bulk
 };
@@ -169,12 +169,11 @@ __device__ __forceinline__ unsigned count_leaves(const Position &p) {
 // others multiply by the number of paths.
 template <LeafCounter Counter, int Plies, bool Split>
 __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
-    finish(const Position *input, unsigned n, Total *totals,
-           unsigned *overflow) {
+    finish(Positions input, unsigned n, Total *totals, unsigned *overflow) {
   const unsigned i = global_index();
   Position p{};
   if (i < n)
-    p = input[i];
+    p = input.get(i);
   Total sum = 0;
   if constexpr (Counter == LeafCounter::Bulk && Plies == 2)
     sum = count_two_plies_bulk<!Split, !Split>(p, i < n);

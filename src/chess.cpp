@@ -69,6 +69,20 @@ const char *parse_fields(std::string_view fen, Board &board) {
   }
 
   update_occupancy(board);
+
+  // Drop rights without a king and rook at home, and an occupied target square.
+  for (int side = 0; side < kColors; ++side) {
+    const int home = side == White ? 0 : 56, shift = side == White ? 0 : 2;
+    const Bitboard king = board.pieces[side][King];
+    const Bitboard rooks = board.pieces[side][Rook];
+    if (!(king & bit(home + SQ_E1)) || !(rooks & bit(home + SQ_H1)))
+      board.castling_rights &= ~(CastleWhiteKing << shift);
+    if (!(king & bit(home + SQ_E1)) || !(rooks & bit(home + SQ_A1)))
+      board.castling_rights &= ~(CastleWhiteQueen << shift);
+  }
+  if (board.ep_square != kNoSquare &&
+      (board.occupied_all & bit(board.ep_square)))
+    board.ep_square = kNoSquare;
   return nullptr;
 }
 

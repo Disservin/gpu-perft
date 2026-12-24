@@ -177,7 +177,8 @@ ctest --test-dir build --output-on-failure
 
 ## Traversal
 
-The default GPU search starts at the root and uses 40-byte positions.
+The default GPU search starts at the root and stores boards in 32 bytes,
+plus 4 bytes for a path count.
 Each warp reserves space for its children in one operation. When a level
 exceeds its allocation, the host retries smaller groups of parents.
 At two plies remaining, frontiers of at least 65,536 positions use fused
@@ -229,7 +230,7 @@ All representatives contribute to the total. A table drains before another
 batch could exceed its capacity and at search completion.
 
 Tables are allocated on first use and sized from the search. Each may take up
-to 224 MiB through depth 7, 1.75 GiB at depth 8 and 7 GiB beyond. Depth 10 uses
+to 208 MiB through depth 7, 1.63 GiB at depth 8 and 6.5 GiB beyond. Depth 10 uses
 two tables, depth 11 three and greater depths four. Allocations shrink according to
 available memory. No results persist between runs.
 
@@ -266,7 +267,7 @@ The usual time and NPS still cover the whole search. For a direct comparison of 
 With three plies remaining, packed totals queue an 18-bit parent index and a
 14-bit move per child. A second kernel applies the move and counts the last two
 plies. Both kernels use the same stream and share a device-side length. The
-256 MiB queue replaces two full board buffers (320 MiB at the default
+256 MiB queue replaces two full board buffers (288 MiB at the default
 capacity). Split and classic searches continue to materialize child boards.
 Small memory budgets fall back to that path automatically.
 

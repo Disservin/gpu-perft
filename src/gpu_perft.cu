@@ -62,6 +62,10 @@ unsigned read(const unsigned *device, const char *what) {
   return value;
 }
 
+// Held while sizing buffers by the free memory and allocating them. Otherwise
+// workers on one device count the same memory twice, and Windows swaps.
+std::mutex allocating;
+
 size_t free_memory() {
   size_t available, total;
   check_cuda(cudaMemGetInfo(&available, &total), "query free memory");
@@ -113,6 +117,22 @@ template <class T> struct Buffer {
     data = nullptr;
     size = 0;
   }
+};
+
+struct PositionBuffer {
+  Buffer<PackedBoard> boards;
+  Buffer<unsigned> roots;
+
+  void allocate(size_t n) {
+    release();
+    boards.allocate(n);
+    roots.allocate(n);
+  }
+  void release() {
+    boards.release();
+    roots.release();
+  }
+  Positions view() const { return {boards.data, roots.data}; }
 };
 
 // Block size of kernels that treat every item alone.
@@ -206,7 +226,7 @@ struct SharedTable {
   // For --timing
   double searched = 0;
   int fills = 0;
-  Buffer<Position> dense;
+  PositionBuffer dense;
   Buffer<Total> slots;
   Buffer<unsigned> used;
 
@@ -235,11 +255,14 @@ struct SharedTable {
     while (wanted < enough)
       wanted *= 2;
     wanted = std::min<size_t>(wanted, maximum);
-    const unsigned size = affordable(wanted, per_device, reserve, limit);
-    if (size > limit)
-      resize(size, batch);
-    else if (!limit)
-      throw std::runtime_error("insufficient memory for the leaf table");
+    {
+      const std::lock_guard lock(allocating);
+      const unsigned size = affordable(wanted, per_device, reserve, limit);
+      if (size > limit)
+        resize(size, batch);
+      else if (!limit)
+        throw std::runtime_error("insufficient memory for the leaf table");
+    }
     clear(slots.data, slots.size, "clear leaf slots");
     clear(used.data, 1, "clear leaf count");
   }
@@ -255,7 +278,7 @@ struct SharedTable {
   }
 
   // Bytes per position including its slots.
-  static constexpr size_t entry_bytes = sizeof(Position) + 2 * sizeof(Total);
+  static constexpr size_t entry_bytes = Positions::bytes + 2 * sizeof(Total);
 
   // Uses given memory instead of allocating any.
   void place(char *memory, size_t bytes, unsigned batch) {
@@ -264,8 +287,11 @@ struct SharedTable {
     if (size < batch)
       throw std::runtime_error("insufficient GPU memory for a planned search");
     limit = maximum = unsigned(size);
-    slots.borrow(reinterpret_cast<Total *>(memory), 2 * size);
-    dense.borrow(reinterpret_cast<Position *>(slots.data + slots.size), size);
+    // In order of alignment
+    dense.boards.borrow(reinterpret_cast<PackedBoard *>(memory), size);
+    slots.borrow(reinterpret_cast<Total *>(dense.boards.data + size), 2 * size);
+    dense.roots.borrow(reinterpret_cast<unsigned *>(slots.data + slots.size),
+                       size);
     if (!used.data)
       used.allocate(1);
   }
@@ -296,8 +322,8 @@ struct Workspace {
   unsigned *size = counters.data;
   unsigned *overflow = counters.data + 1;
   Buffer<unsigned> moves;
-  Buffer<Position> storage; // one batch of roots, then the levels below
-  Buffer<Position> scratch;
+  PositionBuffer storage; // one batch of roots, then the levels below
+  PositionBuffer scratch;
   Buffer<Total> table;
   Buffer<unsigned> order;
   // Tables for the last merged levels, the deepest one first.
@@ -328,6 +354,7 @@ struct Workspace {
         planned(planned),
         threads(block_size(config.threads_per_block)),
         totals(2 * (split ? boards : 1)) {
+    const std::lock_guard lock(allocating);
     clear(totals.data, totals.size, "clear totals");
     clear(counters.data, counters.size, "clear counters");
 
@@ -337,7 +364,7 @@ struct Workspace {
     const size_t dividing = share.depth >= 0;
     const size_t buffers = depth + (cache ? 2 : 0) + dividing;
     capacity = std::min<size_t>(wanted, free_memory() / share.per_device / 5 *
-                                            3 / sizeof(Position) / buffers);
+                                            3 / Positions::bytes / buffers);
     if (cache)
       capacity = std::bit_floor(capacity);
     if (capacity < kMaxMoves)
@@ -348,7 +375,7 @@ struct Workspace {
     // bounded traversal on devices where those buffers would be smaller.
     constexpr size_t queue_size = size_t(QueuedMove::max_parents) * kMaxMoves;
     queue = wants_queue(depth, config, split) &&
-            queue_size * sizeof(unsigned) <= 2ull * capacity * sizeof(Position);
+            queue_size * sizeof(unsigned) <= 2ull * capacity * Positions::bytes;
     if (queue)
       moves.allocate(queue_size);
     storage.allocate(batch + (depth - (queue ? 3 : 1) + dividing) * capacity);
@@ -498,15 +525,15 @@ struct TableOverflow {};
 // Traverses the tree depth first in batches. Copies continue one level deeper.
 struct Search {
   Workspace &ws;
-  Position *arena;
+  Positions arena;
   // Plies left at which positions of other workers are dropped, or -1.
   int share_depth;
   // False below a level that had to be split to fit.
   bool complete = true;
 
   explicit Search(Workspace &ws)
-      : ws(ws), arena(ws.storage.data + ws.batch), share_depth(ws.share.depth) {
-  }
+      : ws(ws), arena(ws.storage.view() + ws.batch),
+        share_depth(ws.share.depth) {}
 
   // Called between kernels. Only reads the clock unless a report is due, since
   // reading the totals waits for all queued kernels.
@@ -530,7 +557,7 @@ struct Search {
     ws.next_report = now + Progress::kInterval;
   }
 
-  void visit(const Position *input, unsigned n, int depth) {
+  void visit(Positions input, unsigned n, int depth) {
     if (!n)
       return;
     if (depth == share_depth)
@@ -559,17 +586,16 @@ struct Search {
   }
 
 private:
-  void visit_chunks(const Position *input, unsigned n, int depth,
-                    unsigned chunk) {
+  void visit_chunks(Positions input, unsigned n, int depth, unsigned chunk) {
     for (unsigned start = 0; start < n; start += chunk)
       visit(input + start, std::min(chunk, n - start), depth);
   }
 
   // Keeps only the positions that belong to this worker.
-  void visit_share(const Position *input, unsigned n, int depth) {
+  void visit_share(Positions input, unsigned n, int depth) {
     Search next = *this;
     next.share_depth = -1;
-    next.arena += ws.capacity;
+    next.arena = arena + ws.capacity;
     next.complete = complete && n <= ws.capacity;
     for (unsigned start = 0; start < n; start += ws.capacity) {
       const unsigned chunk = std::min(ws.capacity, n - start);
@@ -584,9 +610,9 @@ private:
   // Expands a whole batch and continues with the children. No totals are
   // touched until they all fit. Otherwise retry smaller ranges using the same
   // storage.
-  void expand_batch(const Position *input, unsigned n, int depth) {
+  void expand_batch(Positions input, unsigned n, int depth) {
     const bool merge = ws.cache && depth >= 3 && n >= 256;
-    Position *output = merge ? ws.scratch.data : arena;
+    const Positions output = merge ? ws.scratch.view() : arena;
     clear(ws.size, 1, "clear frontier size");
     if (ws.packed)
       expand<<<blocks_for(n, ws.threads), ws.threads,
@@ -607,7 +633,7 @@ private:
     if (merge && children)
       children = merge_scratch(children, ws.filter(depth - 1));
     Search next = *this;
-    next.arena += ws.capacity;
+    next.arena = arena + ws.capacity;
     next.visit(arena, children, depth - 1);
   }
 
@@ -618,17 +644,17 @@ private:
     clear(ws.table.data, slots, "clear transpositions");
     clear(ws.size, 1, "clear unique count");
     group_positions<<<blocks_for(n), kSimpleBlock>>>(
-        ws.scratch.data, n, ws.table.data, slots - 1, filter);
+        ws.scratch.view(), n, ws.table.data, slots - 1, filter);
     check_launch("group positions");
     compact_positions<<<blocks_for(slots), kSimpleBlock>>>(
-        ws.scratch.data, arena, ws.table.data, slots, ws.size);
+        ws.scratch.view(), arena, ws.table.data, slots, ws.size);
     check_launch("compact positions");
     return read(ws.size, "read unique count");
   }
 
   // Leaves
 
-  void count_leaves(const Position *input, unsigned n, int plies) {
+  void count_leaves(Positions input, unsigned n, int plies) {
     if (!ws.packed)
       launch_finish<LeafCounter::Standard>(input, n, plies, 0);
     else if (plies == 1)
@@ -642,7 +668,7 @@ private:
   }
 
   template <LeafCounter Counter>
-  void launch_finish(const Position *input, unsigned n, int plies,
+  void launch_finish(Positions input, unsigned n, int plies,
                      unsigned shared_bytes) {
     const auto one =
         ws.split ? finish<Counter, 1, true> : finish<Counter, 1, false>;
@@ -659,7 +685,7 @@ private:
   // Counts three plies through the move queue, which fits every legal child
   // even at maximum fanout. The default stream orders the producer and consumer
   // without a host read.
-  void count_queued(const Position *input, unsigned n) {
+  void count_queued(Positions input, unsigned n) {
     const auto finish_queue =
         ws.cache ? finish_moves<true> : finish_moves<false>;
     for (unsigned start = 0; start < n; start += QueuedMove::max_parents) {
@@ -706,18 +732,18 @@ private:
     if (!shared.count)
       return;
     if (!ws.queue) {
-      count_leaves(shared.dense.data, shared.count, 2);
+      count_leaves(shared.dense.view(), shared.count, 2);
       return;
     }
     Search next = *this;
     // The table already left out what belongs to other workers.
     if (depth - 1 == share_depth)
       next.share_depth = -1;
-    next.visit(shared.dense.data, shared.count, depth - 1);
+    next.visit(shared.dense.view(), shared.count, depth - 1);
   }
 
   // Lists the parents group by group.
-  void sort_parents(const Position *input, unsigned n) {
+  void sort_parents(Positions input, unsigned n) {
     if (ws.order.size < n)
       ws.order.allocate(n);
     Buffer<unsigned> groups(kGroups);
@@ -735,7 +761,7 @@ private:
 
   // Expands parents into the shared table and drains it whenever it is full.
   // `kept` is the fraction of children in the wanted range.
-  void insert_children(const Position *input, const unsigned *order, unsigned n,
+  void insert_children(Positions input, const unsigned *order, unsigned n,
                        int depth, const HashRange &wanted, double kept) {
     SharedTable &shared = *table_at(depth);
     for (unsigned done = 0; done < n;) {
@@ -755,7 +781,7 @@ private:
           std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
-          input, order, done, chunk, shared.dense.data, shared.slots.data,
+          input, order, done, chunk, shared.dense.view(), shared.slots.data,
           unsigned(shared.slots.size), shared.used.data, wanted,
           ws.filter(depth - 1));
       check_launch("collect shared positions");
@@ -775,7 +801,7 @@ private:
   // Collects an upper level of a planned part. If it does not fit, sweep the
   // parents once per hash range. The first range shows how wide the others may
   // be.
-  void collect_planned(const Position *input, unsigned n, int depth) {
+  void collect_planned(Positions input, unsigned n, int depth) {
     SharedTable &shared = *table_at(depth);
     if (!shared.started)
       start_table(depth, n, complete);
@@ -810,7 +836,7 @@ private:
   // likely to overflow it, the last level takes the parents in groups with few
   // common children. Levels above sweep the parents once per partition, chosen
   // so that the level below can group them in turn.
-  void collect_children(const Position *input, unsigned n, int depth) {
+  void collect_children(Positions input, unsigned n, int depth) {
     constexpr double max_partitions = 64;
     SharedTable &shared = *table_at(depth);
     const HashRange range =
@@ -901,17 +927,21 @@ private:
     Search traversal(ws);
 
     const auto begin = std::chrono::steady_clock::now();
-    std::vector<Position> host(ws.batch);
+    std::vector<PackedBoard> host(ws.batch);
+    std::vector<unsigned> roots(ws.batch);
     for (size_t start = 0; start < boards.size(); start += ws.batch) {
       const unsigned n = std::min(ws.batch, boards.size() - start);
       for (unsigned i = 0; i < n; ++i) {
         const Board &board = boards[start + i];
-        host[i] = Position::pack(board, split ? start + i : 1);
-        if (config.packed && board.side_to_move == Black)
-          host[i] = host[i].reverse();
+        roots[i] = split ? start + i : 1;
+        Position p = Position::pack(board, roots[i]);
+        if (board.side_to_move == Black)
+          p = p.reverse();
+        host[i] = PackedBoard::pack(p);
       }
-      upload(ws.storage.data, host.data(), n, "upload roots");
-      traversal.visit(ws.storage.data, n, depth);
+      upload(ws.storage.boards.data, host.data(), n, "upload roots");
+      upload(ws.storage.roots.data, roots.data(), n, "upload root counts");
+      traversal.visit(ws.storage.view(), n, depth);
     }
     traversal.finish_tables();
 

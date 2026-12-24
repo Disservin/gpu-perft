@@ -40,7 +40,7 @@ flowchart TD
 | --- | --- |
 | `main.cpp`, `perft.cpp`, `chess.cpp` | Command line, choice of CPU or GPU, FEN |
 | `chess_attacks.hpp`, `chess_movegen.hpp` | Attack sets, pins and checks, legal moves |
-| `chess_position.hpp` | The packed 40-byte board |
+| `chess_position.hpp` | The board that kernels work on and its 32-byte form in memory |
 | `chess_leaf.hpp`, `chess_bulk.hpp` | Counting one and two plies without a move list |
 | `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
 | `side_key.hpp`, `parts.cpp` | Planning the parts of deep searches |
@@ -58,10 +58,12 @@ All `chess_*` headers run on both the CPU and the GPU.
    CPU. The CPU stores that prefix in host memory. In split mode the CPU
    makes each root move first and applies the fallback threshold to the
    remaining depth.
-2. **Pack the board.** [Position](../src/chess_position.hpp) occupies 40 bytes.
-   Three 64-bit planes encode piece types and a fourth records color.
-   Two 32-bit fields hold game state and either a path weight or a root
-   index. Packed generation mirrors ranks and swaps colors so the moving
+2. **Pack the board.** [PackedBoard](../src/chess_position.hpp) occupies 32 bytes.
+   Three 64-bit planes encode piece types and a fourth records color. Unused
+   codes hold the state: a rook that may still castle has a code of its own,
+   and the en passant square is empty but white. A separate array holds a
+   32-bit path weight or root index for each board. Kernels unpack both into a
+   `Position` with explicit state. Packed generation mirrors ranks and swaps colors so the moving
    side always plays as White. Castling and en passant follow the same
    transformation. Move clocks do not affect perft.
 3. **Expand a batch.** Each GPU thread generates legal moves for a parent.
@@ -127,7 +129,7 @@ again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
 up, so it cannot overflow. A full table drains, and the tables drain from the
 top at the end. Each is allocated on first use and
-sized from the number of parents, up to 2^27 positions (7 GiB) and subject to
+sized from the number of parents, up to 2^27 positions (6.5 GiB) and subject to
 free memory. Tables live for one search. Cached NPS therefore measures all
 represented paths, including repeated positions.
 
@@ -242,7 +244,7 @@ the queue length, applies each move and counts plies eight and nine. No host
 read of the queue length is needed.
 
 The queue holds up to 262,144 parents × 256 moves × 4 bytes, or 256 MiB.
-It replaces two 160 MiB board buffers at the default frontier capacity.
+It replaces two 144 MiB board buffers at the default frontier capacity.
 The engine falls back to full boards for small memory budgets, standard
 generation, or the classic reply counter.
 
