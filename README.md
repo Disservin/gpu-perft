@@ -62,6 +62,18 @@ The same as speeds, where *(est.)* again marks estimates:
   GPUs divide the work perfectly. Those for four GPUs at depths 8 and 9 are the least
   certain, since startup dominates them.
 
+### Depth 16
+
+Depth 16 has not been run completely. These are readings from unfinished
+[slices](#run) of the start position, which is divided into 16 of them:
+
+| GPUs | Average speed | Per GPU | Last 5 minutes |
+| --- | ---: | ---: | ---: |
+| 8× RTX 5090 | 273,000 tnps | 34,100 tnps | 326,000 tnps |
+| 8× RTX PRO 6000 Blackwell Workstation Edition | 371,000 tnps | 46,400 tnps | – |
+
+Commit `b998e0b` for both cards, speeds may vary depending on the part of the slice being processed.
+
 ### Other positions
 
 RTX 4090, from before the merging of queued moves:
