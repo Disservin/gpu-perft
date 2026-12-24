@@ -296,9 +296,9 @@ struct SharedTable {
     if (size < batch)
       throw std::runtime_error("insufficient GPU memory for a planned search");
     limit = maximum = unsigned(size);
-    slots.borrow(reinterpret_cast<Total *>(memory), 2 * size);
-    dense.borrow(reinterpret_cast<CompactPosition *>(slots.data + slots.size),
-                 size);
+    dense.borrow(reinterpret_cast<CompactPosition *>(memory), size);
+    slots.borrow(reinterpret_cast<Total *>(memory + bytes) - 2 * size,
+                 2 * size);
     if (!used.data)
       used.allocate(1);
   }
@@ -354,6 +354,10 @@ struct Workspace {
   // Which positions to keep with 4 and with 6 plies left. Only parts that the
   // plan cannot divide any further are searched in several ranges.
   HashRange keep_four, keep_six;
+  // Key bits separate positions with equal children, so merging queued moves
+  // costs more than it saves for parts with at least this many of them.
+  int unmerged_bits = kMaxCubeBits + 1;
+  bool timing;
 
   Progress *progress = nullptr; // shared by all workers, null if disabled
   size_t worker = 0;
@@ -364,7 +368,7 @@ struct Workspace {
             const Share &share, bool planned = false)
       : split(split), packed(config.packed), fast_count(config.fast_count),
         cache(config.cache && !split && depth >= 3), share(share),
-        planned(planned), threads(block_size(config.threads_per_block)),
+        planned(planned), timing(config.timing), threads(block_size(config.threads_per_block)),
         totals(2 * (split ? boards : 1)) {
     const std::lock_guard lock(allocating);
     clear(totals.data, totals.size, "clear totals");
@@ -409,6 +413,8 @@ struct Workspace {
 
   // Forgets everything about the last search.
   void reset() {
+    if (planned && overlapping)
+      overlap_tables(true);
     clear(totals.data, totals.size, "clear totals");
     clear(counters.data, counters.size, "clear counters");
     for (SharedTable &shared : tables) {
@@ -488,31 +494,20 @@ struct Workspace {
   //   |              | 9 | 8 |    7 plies left     |
   //   |        3 plies left         | 4 plies left |
   //
-  // This works if the tables with 4 and 6 plies left do not overflow. Otherwise
-  // TableOverflow ends the search and it has to be repeated. `six` is the share
-  // of the table with 6 plies left. A larger one leaves less for 5 plies, which
-  // then takes more sweeps. The last resort is separate tables.
-  static constexpr double kSix = 0.27, kLargeSix = 0.47;
-  void overlap_tables(bool overlap, double six = kSix) {
+  // These are only the first limits, see release_after(). This works if the
+  // tables with 4 and 6 plies left do not overflow. Otherwise TableOverflow ends
+  // the search and the part has to be divided.
+  void overlap_tables(bool overlap) {
     overlapping = overlap;
-    const auto place = [&](int level, double first, double last) {
-      const auto at = [&](double x) {
-        return size_t(double(arena.size) * x) / 64 * 64;
-      };
-      if (level < levels)
-        tables[level].place(arena.data + at(first), at(last) - at(first),
-                            capacity);
-    };
     if (overlap) {
       constexpr double four = 0.63;
-      if (levels <= 3)
-        six = 0;
-      place(3, 0, six);
-      place(2, six, four);
-      place(1, four, 1);
+      const double six = levels > 3 ? 0.5 : 0;
       const bool all = levels == kMaxTables;
-      const double eight = all ? six + 0.12 : six;
-      const double seven = all ? eight + 0.10 : six;
+      const double eight = all ? six + 0.11 : six;
+      const double seven = all ? eight + 0.09 : six;
+      place(3, 0, six);
+      place(2, levels > 3 ? 0.4 : 0, four);
+      place(1, four, 1);
       place(6, six, eight);
       place(5, eight, seven);
       place(4, seven, 1);
@@ -528,6 +523,63 @@ struct Workspace {
       place(i, first, std::min(last, 1.0));
       first = last;
     }
+  }
+
+  // Gives one table a part of the arena.
+  void place(int level, double first, double last) {
+    const auto at = [&](double x) {
+      return size_t(double(arena.size) * x) / 64 * 64;
+    };
+    place_bytes(level, at(first), at(last));
+  }
+
+  void place_bytes(int level, size_t first, size_t last) {
+    if (level < levels)
+      tables[level].place(arena.data + first, last - first, capacity);
+  }
+
+  // Called when a table and all above it are complete. Only its positions are
+  // still needed, so lower tables that have not been started take the memory of
+  // its slots and what it did not use.
+  void release_after(int level) {
+    if (!overlapping || level == 0 || tables[level - 1].started)
+      return;
+    const SharedTable &table = tables[level];
+    const size_t end = arena.size / 64 * 64;
+    const size_t begin = size_t(reinterpret_cast<char *>(table.dense.data) -
+                                arena.data);
+    const size_t used =
+        begin + (size_t(table.count) * sizeof(CompactPosition) + 63) / 64 * 64;
+    const auto between = [&](double x) {
+      return used + size_t(double(end - used) * x) / 64 * 64;
+    };
+    switch (level + 3) {
+    case 9:
+      place_bytes(5, used, between(0.3));
+      place_bytes(4, between(0.3), end);
+      break;
+    case 8:
+      place_bytes(4, used, end);
+      break;
+    case 6:
+      place_bytes(2, used, between(0.5));
+      place_bytes(1, between(0.5), end);
+      break;
+    case 5:
+      place_bytes(1, used, end);
+      break;
+    case 4:
+      // Either side of the positions, but no more than can be ordered.
+      if (begin > end - used)
+        place_bytes(0, 0, std::min(begin, max_ordered()));
+      else
+        place_bytes(0, used, std::min(end, used + max_ordered()));
+      break;
+    }
+  }
+
+  size_t max_ordered() const {
+    return order.size * SharedTable::entry_bytes / 64 * 64;
   }
 
   void plan_tables(int depth, bool required) {
@@ -615,8 +667,10 @@ struct Search {
 
   // Searches what is left in the shared tables, from the top down.
   void finish_tables() {
-    for (int level = ws.levels; level-- > 0;)
+    for (int level = ws.levels; level-- > 0;) {
+      ws.release_after(level);
       drain(collect_depth() + level);
+    }
   }
 
 private:
@@ -716,6 +770,18 @@ private:
     poll_progress();
   }
 
+  // Queues the moves of one batch that lead to different positions.
+  MoveTable queue_distinct(Positions input, unsigned parents) {
+    const unsigned slots = std::bit_ceil(parents * MoveTable::slots_per_parent);
+    clear(ws.move_table.data, slots, "clear move table");
+    const MoveTable merged{ws.move_table.data, slots - 1};
+    expand_distinct<<<blocks_for(parents, ws.threads), ws.threads,
+                      ws.threads * MoveWindow::bytes_per_thread>>>(
+        input, parents, ws.moves.data, parents * kMaxMoves, ws.size, merged);
+    check_launch("queue distinct moves");
+    return merged;
+  }
+
   // Counts three plies through the move queue, which fits every legal child
   // even at maximum fanout. The default stream orders the producer and consumer
   // without a host read. Up to MoveTable::max_parents parents can merge equal
@@ -728,16 +794,9 @@ private:
       set_plies_left(3);
       clear(ws.size, 1, "clear move count");
       MoveTable merged;
-      if (merge) {
-        const unsigned slots =
-            std::bit_ceil(parents * MoveTable::slots_per_parent);
-        clear(ws.move_table.data, slots, "clear move table");
-        merged = {ws.move_table.data, slots - 1};
-        expand_distinct<<<blocks_for(parents, ws.threads), ws.threads,
-                          ws.threads * MoveWindow::bytes_per_thread>>>(
-            input + start, parents, ws.moves.data, parents * kMaxMoves, ws.size,
-            merged);
-      } else
+      if (merge)
+        merged = queue_distinct(input + start, parents);
+      else
         expand<<<blocks_for(parents, ws.threads), ws.threads,
                  ws.threads * MoveWindow::bytes_per_thread>>>(
             input + start, parents, ws.moves.data, parents * kMaxMoves,
@@ -792,11 +851,25 @@ private:
     const unsigned batch = MoveTable::max_parents;
     const SharedTable *above = table_at(depth + 1);
     // Partitions of the level above leave few equal moves to merge.
-    const bool merge = ws.queue && !(above && above->partitioned);
+    bool merge = ws.queue && !(above && above->partitioned);
+    const int bits = std::popcount(ws.part);
+    if (ws.planned && bits >= ws.unmerged_bits)
+      merge = false;
     const unsigned *order = nullptr;
     if (merge && shared.count > batch &&
         sort_positions(input, shared.count, ws.order))
       order = ws.order.data;
+    if (merge && ws.planned && shared.count >= 16 * batch) {
+      // Merging makes both kernels slower by about a fifth. Only a clear result
+      // counts for other parts.
+      const double distinct = distinct_moves(input, order, shared.count);
+      merge = distinct < 0.82;
+      if (distinct > 0.86)
+        ws.unmerged_bits = std::min(ws.unmerged_bits, bits);
+      if (ws.timing)
+        std::cerr << "merging leaves " << 100 * distinct << "% of moves with "
+                  << bits << " key bits\n";
+    }
     for (unsigned start = 0; start < shared.count; start += batch) {
       const unsigned n = std::min(batch, shared.count - start);
       const Positions unpacked = ws.unpacked.view();
@@ -808,6 +881,28 @@ private:
       else
         count_leaves(unpacked, n, 2);
     }
+  }
+
+  // The fraction of queued moves that merging would leave, from a few batches.
+  double distinct_moves(CompactPositions input, const unsigned *order,
+                        unsigned count) {
+    constexpr unsigned n = MoveTable::max_parents, samples = 4;
+    const Positions unpacked = ws.unpacked.view();
+    double all = 1, distinct = 0;
+    for (unsigned i = 0; i < samples; ++i) {
+      unpack_positions<<<blocks_for(n), kSimpleBlock>>>(
+          input, order, count / samples * i, n, unpacked);
+      clear(ws.size, 1, "clear move count");
+      expand<<<blocks_for(n, ws.threads), ws.threads,
+               ws.threads * MoveWindow::bytes_per_thread>>>(
+          unpacked, n, ws.moves.data, n * kMaxMoves, ws.size);
+      check_launch("queue moves");
+      all += read(ws.size, "read move count");
+      clear(ws.size, 1, "clear move count");
+      queue_distinct(unpacked, n);
+      distinct += read(ws.size, "read move count");
+    }
+    return distinct / all;
   }
 
   // Lists positions group by group. Returns false if there is no memory for it,
@@ -1003,24 +1098,17 @@ public:
   }
 
 private:
-  // Repeats parts that are too large, first with a larger table for 6 plies
-  // left and then in halves, which repeats only the plies above the division.
-  // Separate tables can take ten times as long, so they are the last resort.
-  NodeCount run_part(const std::vector<Board> &boards, const KeyCube &cube,
-                     double six = Workspace::kSix) {
+  // Repeats parts that are too large in halves, which repeats only the plies
+  // above the division.
+  NodeCount run_part(const std::vector<Board> &boards, const KeyCube &cube) {
     ws.select_part(cube, config.timing);
     ws.keep_four = ws.keep_six = {};
+    ws.overlap_tables(true);
     TableOverflow full{};
-    for (;;) {
-      ws.overlap_tables(true, six);
-      try {
-        return search(boards).front();
-      } catch (const TableOverflow &overflow) {
-        full = overflow;
-        if (full.depth != 6 || six == Workspace::kLargeSix)
-          break;
-        six = Workspace::kLargeSix;
-      }
+    try {
+      return search(boards).front();
+    } catch (const TableOverflow &overflow) {
+      full = overflow;
     }
     if (!splitter)
       splitter = std::make_unique<PartSplitter>(boards.front(), depth);
@@ -1028,19 +1116,19 @@ private:
         !halves.empty()) {
       NodeCount total = 0;
       for (const KeyCube &half : halves)
-        add_nodes(total, run_part(boards, half, six));
+        add_nodes(total, run_part(boards, half));
       return total;
     }
     if (ws.progress)
       ws.progress->add_oversized();
-    return run_ranges(boards, six, full);
+    return run_ranges(boards, full);
   }
 
   // Searches a part in ranges of the hash of the side that has just moved.
   // Ranges with 4 plies left repeat only the levels above. Those with 6 plies
   // left also repeat many positions below, but still far fewer than separate
   // tables, which remain for devices with little memory.
-  NodeCount run_ranges(const std::vector<Board> &boards, double six,
+  NodeCount run_ranges(const std::vector<Board> &boards,
                        const TableOverflow &full) {
     HashRange &kept = full.depth == 6 ? ws.keep_six : ws.keep_four;
     const HashRange whole = kept;
@@ -1049,7 +1137,7 @@ private:
     if (whole.last - whole.first < 256) {
       ws.overlap_tables(false);
       const NodeCount nodes = search(boards).front();
-      ws.overlap_tables(true, six);
+      ws.overlap_tables(true);
       return nodes;
     }
     NodeCount total = 0;
@@ -1058,7 +1146,7 @@ private:
       try {
         add_nodes(total, search(boards).front());
       } catch (const TableOverflow &again) {
-        add_nodes(total, run_ranges(boards, six, again));
+        add_nodes(total, run_ranges(boards, again));
       }
     }
     kept = whole;

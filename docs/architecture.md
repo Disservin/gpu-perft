@@ -227,9 +227,9 @@ and 23% at depth 16. The plan does not depend on the device, so machines can sha
 
 Levels finish from the top down, so tables take over the memory of finished ones.
 The tables with four and six plies left must not overflow then. The level with five
-plies left is swept once per hash range if it does not fit. If the table with six
-plies left overflows, the part is repeated with a larger one that takes memory from
-the level below. If that is not enough either, or with four plies left, the part is
+plies left is swept once per hash range if it does not fit. A finished table only
+needs its positions, so lower tables that have not been started take the memory of
+its slots and whatever it did not use. If one of the two overflows, the part is
 [divided](../src/parts.cpp) by another bit of the key and the counts of both halves
 are added. This does not change the plan. Parts with 28 bits or a single key cannot
 be divided like that. They are searched in ranges of the hash of the side that has
@@ -255,6 +255,13 @@ parts with few key bits, which need many positions of the upper levels.
 | Part 20 | 83 s | 49 s |
 
 These times include about 5 s of startup and planning, which a long run needs once.
+
+Key bits also put parents of equal children into different parts, so
+[merging queued moves](#merging-queued-moves) saves less in deep searches. With 17
+or more bits at depth 16 it leaves about 90% of the moves and costs more than it
+saves. A few batches of each large table are queued both ways to decide. Parts 0 to
+59 of depth 16 took 1,311 s with this and the reuse of finished tables, against
+1,495 s before.
 `--timing` prints the time spent on filling each table.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
