@@ -45,6 +45,9 @@ IMAGE = "vastai/base-image:cuda-12.8.1-auto"
 DISK = 20  # GB
 LABEL = "gpu-perft-slice-"
 BID_MARGIN = 13  # percent over the minimum bid
+# A part takes about 20 s on average and some take half an hour. With fewer parts
+# per GPU, too many GPUs would wait for the last ones.
+PARTS_PER_GPU = 20
 
 # Seconds.
 POLL = 20
@@ -177,6 +180,22 @@ def find_offers(args: argparse.Namespace) -> list[Offer]:
     return sorted(offers, key=lambda offer: (offer.price / offer.gpus, -offer.gpus))
 
 
+def choose(
+    offers: list[Offer], left: int, tried: set[int], min_gpus: int
+) -> Offer | None:
+    """The cheapest offer per GPU that is not too large for the parts left.
+
+    `offers` must be sorted by price per GPU.
+    """
+    limit = max(min_gpus, left // PARTS_PER_GPU, 1)
+    free = [offer for offer in offers if offer.machine not in tried]
+    for offer in free:
+        if offer.gpus <= limit:
+            return offer
+    # The additional GPUs would mostly be idle, so the total price counts.
+    return min(free, key=lambda offer: offer.price, default=None)
+
+
 def slice_range(name: str) -> range:
     size = -(-PARTS // len(SLICES))
     first = SLICES.index(name) * size
@@ -189,6 +208,10 @@ def count_finished(directory: Path, name: str) -> int:
         return 0
     done = finished_parts(path.read_bytes())
     return sum(part in done for part in slice_range(name))
+
+
+def count_left(directory: Path, name: str) -> int:
+    return len(slice_range(name)) - count_finished(directory, name)
 
 
 def is_watched(directory: Path, name: str) -> bool:
@@ -488,14 +511,16 @@ class Runner:
         now = time.monotonic()
         tried = {machine for machine, end in self.avoided.items() if now < end}
         names = waiting[:free]
-        for offer in offers:
-            if not names or stopping:
+        while names:
+            if stopping:
                 return
-            # A machine has overlapping offers for different numbers of GPUs.
-            if offer.machine in tried:
-                continue
-            tried.add(offer.machine)
             name = names[0]
+            left = count_left(self.args.dir, name)
+            offer = choose(offers, left, tried, self.args.min_gpus)
+            if offer is None:
+                break
+            # A machine has overlapping offers for different numbers of GPUs.
+            tried.add(offer.machine)
             say(f"{name}: renting {offer}")
             command = [
                 "create", "instance", str(offer.id), "--image", self.args.image,
@@ -586,16 +611,19 @@ def dry_run(args: argparse.Namespace) -> int:
         print(f"would destroy leftover instance {instance}, {row['label']}")
     names = open_slices(args, set())
     print(f"open slices: {' '.join(names) or 'none'}")
-    names = names[: args.max_instances]
-    machines = set()
     offers = find_offers(args)
+    chosen: dict[int, str] = {}
+    machines: set[int] = set()
+    for name in names[: args.max_instances]:
+        left = count_left(args.dir, name)
+        offer = choose(offers, left, machines, args.min_gpus)
+        if offer is None:
+            break
+        machines.add(offer.machine)
+        chosen[offer.id] = f"  <- slice {name}, {left} parts left"
     print(f"{len(offers)} offers up to ${args.max_price} per GPU and hour")
     for offer in offers:
-        choice = ""
-        if names and offer.machine not in machines:
-            machines.add(offer.machine)
-            choice = f"  <- slice {names.pop(0)}"
-        print(f"  {offer}{choice}")
+        print(f"  {offer}{chosen.get(offer.id, '')}")
     return 0
 
 
