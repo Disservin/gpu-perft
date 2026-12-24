@@ -40,6 +40,25 @@ short ones.
 - Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`
 - Position 3: `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1`
 
+Compared with [perft_gpu_2026](https://github.com/ankan-ban/perft_gpu_2026) from
+the start position on the same RTX 4090. The ratio is its time divided by ours,
+so above 1× gpu-perft is faster.
+
+| Depth | gpu-perft, with TT | perft_gpu_2026, with TT | Ratio | gpu-perft, without TT | perft_gpu_2026, without TT | Ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 0.200 s | 0.023 s | 0.12× | 0.214 s | 0.101 s | 0.47× |
+| 9 | 0.326 s | 0.302 s | 0.93× | 1.36 s | 2.70 s | 2.0× |
+| 10 | 1.74 s | 3.89 s | 2.2× | 35.0 s | 93.6 s | 2.7× |
+| 11 | 15.8 s | 57.9 s | 3.7× | – | – | – |
+
+The perft_gpu_2026 times are the ones it prints, from a release build of commit
+`cb18c41` on a machine with 20 GB of memory available to WSL. They are medians of
+three runs, except for single runs at depth 11 and at depth 10 without TT. With TT
+it used `-ld 8`, as in its own RTX 4090 results. The two programs time different
+things. Our times include about 0.15 s of CUDA startup, while perft_gpu_2026 leaves
+out its startup and table allocation. It also searches all lower depths first and
+keeps their table entries. This matters most at depths 8 and 9.
+
 Single runs on NVIDIA GH200 120GB (sm_90) with the default mode:
 
 | Position | Depth | GPUs | Nodes | With TT | Speed |
