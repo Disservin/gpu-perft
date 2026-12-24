@@ -146,18 +146,26 @@ class Offer:
         )
 
 
-def find_offers(args: argparse.Namespace) -> list[Offer]:
-    """Offers within the price limit, the cheapest per GPU first."""
-    query = (
-        f"gpu_name={GPU} num_gpus>={args.min_gpus} cuda_vers>=12.8"
-        " cpu_arch=amd64 reliability>0.95"
-    )
-    rows = vast(
-        "search", "offers", query, "--storage", str(DISK), "--limit", "200",
-        "--type", "on-demand" if args.on_demand else "bid", "-o", "dph",
-    )  # fmt: skip
-    if not isinstance(rows, list):
-        raise VastError(f"unexpected list of offers: {str(rows)[:200]}")
+def find_offers(args: argparse.Namespace, small: bool) -> list[Offer]:
+    """Offers within the price limit, the cheapest per GPU first.
+
+    With `small` also those below --min-gpus.
+    """
+    # Separate searches, so that small offers do not use up the limit of results.
+    sizes = [f"num_gpus>={args.min_gpus}"]
+    if small:
+        sizes.append(f"num_gpus<{args.min_gpus}")
+    rows = []
+    for size in sizes:
+        found = vast(
+            "search", "offers",
+            f"gpu_name={GPU} {size} cuda_vers>=12.8 cpu_arch=amd64 reliability>0.95",
+            "--storage", str(DISK), "--limit", "200",
+            "--type", "on-demand" if args.on_demand else "bid", "-o", "dph",
+        )  # fmt: skip
+        if not isinstance(found, list):
+            raise VastError(f"unexpected list of offers: {str(found)[:200]}")
+        rows += found
     offers = []
     for row in rows:
         gpus = row["num_gpus"]
@@ -185,10 +193,17 @@ def choose(
 ) -> Offer | None:
     """The cheapest offer per GPU that is not too large for the parts left.
 
-    `offers` must be sorted by price per GPU.
+    `offers` must be sorted by price per GPU. With fewer parts than `min_gpus`, a
+    smaller machine is enough.
     """
-    limit = max(min_gpus, left // PARTS_PER_GPU, 1)
-    free = [offer for offer in offers if offer.machine not in tried]
+    least, limit = min_gpus, max(min_gpus, left // PARTS_PER_GPU)
+    if left < min_gpus:
+        least, limit = 1, max(left, 1)
+    free = [
+        offer
+        for offer in offers
+        if offer.machine not in tried and offer.gpus >= least
+    ]
     for offer in free:
         if offer.gpus <= limit:
             return offer
@@ -503,20 +518,20 @@ class Runner:
         if free <= 0 or time.monotonic() < self.next_search:
             return
         self.next_search = time.monotonic() + SEARCH_INTERVAL
+        names = waiting[:free]
+        left = {name: count_left(self.args.dir, name) for name in names}
         try:
-            offers = find_offers(self.args)
+            offers = find_offers(self.args, min(left.values()) < self.args.min_gpus)
         except VastError as error:
             say(str(error))
             return
         now = time.monotonic()
         tried = {machine for machine, end in self.avoided.items() if now < end}
-        names = waiting[:free]
         while names:
             if stopping:
                 return
             name = names[0]
-            left = count_left(self.args.dir, name)
-            offer = choose(offers, left, tried, self.args.min_gpus)
+            offer = choose(offers, left[name], tried, self.args.min_gpus)
             if offer is None:
                 break
             # A machine has overlapping offers for different numbers of GPUs.
@@ -611,16 +626,17 @@ def dry_run(args: argparse.Namespace) -> int:
         print(f"would destroy leftover instance {instance}, {row['label']}")
     names = open_slices(args, set())
     print(f"open slices: {' '.join(names) or 'none'}")
-    offers = find_offers(args)
+    names = names[: args.max_instances]
+    left = {name: count_left(args.dir, name) for name in names}
+    offers = find_offers(args, min(left.values(), default=0) < args.min_gpus)
     chosen: dict[int, str] = {}
     machines: set[int] = set()
-    for name in names[: args.max_instances]:
-        left = count_left(args.dir, name)
-        offer = choose(offers, left, machines, args.min_gpus)
+    for name in names:
+        offer = choose(offers, left[name], machines, args.min_gpus)
         if offer is None:
             break
         machines.add(offer.machine)
-        chosen[offer.id] = f"  <- slice {name}, {left} parts left"
+        chosen[offer.id] = f"  <- slice {name}, {left[name]} parts left"
     print(f"{len(offers)} offers up to ${args.max_price} per GPU and hour")
     for offer in offers:
         print(f"  {offer}{chosen.get(offer.id, '')}")
@@ -638,7 +654,10 @@ def parse_args() -> argparse.Namespace:
         "--max-instances", type=int, default=1, help="at the same time, 1 by default"
     )
     parser.add_argument(
-        "--min-gpus", type=int, default=1, help="per instance, 1 by default"
+        "--min-gpus",
+        type=int,
+        default=1,
+        help="per instance, 1 by default. Slices with fewer parts left may get fewer",
     )
     parser.add_argument(
         "--bid-margin",
