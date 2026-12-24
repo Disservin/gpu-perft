@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "side_key.hpp"
@@ -18,11 +19,19 @@ constexpr int kMaxCubeBits = 28;
 // are estimates and affect only the speed. Every machine gets the same result.
 std::vector<KeyCube> plan_parts(const Board &board, int depth);
 
-// Divides one part further if a device cannot hold it. Both halves together
-// count the same paths as the part, so the plan stays valid. Returns nothing if
-// the part has all bits or a single key.
-std::vector<KeyCube> split_part(const Board &board, int depth,
-                                const KeyCube &part);
+// Divides parts further if a device cannot hold them. Both halves together count
+// the same paths as the part, so the plan stays valid.
+class PartSplitter {
+public:
+  // Takes seconds for deep searches.
+  PartSplitter(const Board &board, int depth);
+  ~PartSplitter();
+  // Returns nothing if the part has all bits or a single key.
+  std::vector<KeyCube> split(const KeyCube &part) const;
+
+private:
+  std::unique_ptr<class Planner> planner;
+};
 
 // Identifies a plan.
 std::uint64_t plan_fingerprint(const std::vector<KeyCube> &parts);

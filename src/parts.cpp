@@ -130,6 +130,8 @@ struct Node {
   std::vector<unsigned> parents;
 };
 
+} // namespace
+
 // Divides sets of keys, based on what both sides can reach.
 class Planner {
 public:
@@ -232,8 +234,6 @@ private:
   Node all;
 };
 
-} // namespace
-
 std::vector<KeyCube> plan_parts(const Board &board, int depth) {
   const int plies = depth - kPlanDepth;
   if (plies < 1)
@@ -267,16 +267,19 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
   return done;
 }
 
-std::vector<KeyCube> split_part(const Board &board, int depth,
-                                const KeyCube &part) {
-  const int plies = depth - kPlanDepth;
-  if (plies < 1)
-    return {};
-  const Planner planner(board, plies);
+PartSplitter::PartSplitter(const Board &board, int depth) {
+  if (depth > kPlanDepth)
+    planner = std::make_unique<Planner>(board, depth - kPlanDepth);
+}
+
+PartSplitter::~PartSplitter() = default;
+
+std::vector<KeyCube> PartSplitter::split(const KeyCube &part) const {
   std::vector<KeyCube> result;
-  for (const Node &half :
-       planner.halves(planner.select(planner.everything(), part)))
-    result.push_back(half.cube);
+  if (planner)
+    for (const Node &half :
+         planner->halves(planner->select(planner->everything(), part)))
+      result.push_back(half.cube);
   return result;
 }
 

@@ -238,11 +238,13 @@ are repeated. Separate tables remain for ranges that are still too large.
 
 | Startpos D16 on an RTX 4090 | Separate tables | Now |
 | --- | ---: | ---: |
-| Part 5, divided by key | 215 s | 120 s |
-| Part 7, two hash ranges | over 16 min | 85 s |
+| Part 5, divided by key | 215 s | 74 s |
+| Part 7, two hash ranges | over 16 min | under 85 s |
 
-`--timing` prints the time spent on filling each table. In deep searches the levels
-above the division take much of it.
+From depth 16 a sixth table merges positions with eight plies left. Otherwise many
+batches expand the same ones, and the table below fills up with repeated positions.
+It took part 11 from 35 to 19 s and part 8 from 20 to 15 s, including about 5 s of
+startup and planning. `--timing` prints the time spent on filling each table.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |

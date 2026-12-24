@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -162,7 +163,9 @@ bool wants_tables(int depth, const GpuConfig &config, bool split, bool queue) {
 
 // Upper levels hold far fewer positions than the last one. Merging them
 // completely removes repeated work from every level below.
-constexpr int kMaxTables = 5;
+constexpr int kMaxTables = 6;
+// Below this depth, merging 8 plies before the end within batches is enough.
+constexpr int kSixTablesDepth = 16;
 int wanted_levels(int depth, bool queue) {
   return queue ? std::clamp(depth - 8, 1, 4) : 1;
 }
@@ -467,7 +470,7 @@ struct Workspace {
       throw std::runtime_error("insufficient GPU memory for a planned search");
     keys.allocate(size_t(kFilters) * kKeyWords);
     key_index.allocate(KeyIndex::size);
-    levels = std::clamp(depth - 8, 2, kMaxTables);
+    levels = depth >= kSixTablesDepth ? kMaxTables : std::clamp(depth - 8, 2, 5);
     // Leave memory for other applications. Windows swaps when it runs out.
     const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
     // Ordering the last table takes one more word for each position. It never
@@ -481,7 +484,7 @@ struct Workspace {
   // it does, at most three of them are in use:
   //
   //   | 6 plies left | 5 plies left | 4 plies left |
-  //   |              |        7 plies left         |
+  //   |              | 8 |      7 plies left       |
   //   |        3 plies left         | 4 plies left |
   //
   // This works if the tables with 4 and 6 plies left do not overflow. Otherwise
@@ -506,11 +509,14 @@ struct Workspace {
       place(3, 0, six);
       place(2, six, four);
       place(1, four, 1);
-      place(4, six, 1);
+      const double seven = levels > 5 ? six + 0.15 : six;
+      place(5, six, seven);
+      place(4, seven, 1);
       place(0, 0, levels > 2 ? four : 0.6);
       return;
     }
-    constexpr double shares[kMaxTables] = {0.23, 0.35, 0.32, 0.07, 0.03};
+    constexpr double shares[kMaxTables] = {0.23, 0.35, 0.32, 0.07, 0.03,
+                                             0.03};
     const double sum = std::accumulate(shares, shares + levels, 0.0);
     double first = 0;
     for (int i = 0; i < levels; ++i) {
@@ -1012,7 +1018,9 @@ private:
         six = Workspace::kLargeSix;
       }
     }
-    if (const auto halves = split_part(boards.front(), depth, cube);
+    if (!splitter)
+      splitter = std::make_unique<PartSplitter>(boards.front(), depth);
+    if (const auto halves = splitter->split(cube);
         !halves.empty()) {
       NodeCount total = 0;
       for (const KeyCube &half : halves)
@@ -1119,6 +1127,7 @@ private:
   const GpuConfig &config;
   bool split;
   KeyCube part;
+  std::unique_ptr<PartSplitter> splitter; // made for the first large part
   Workspace ws;
 };
 
