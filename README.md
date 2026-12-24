@@ -228,6 +228,9 @@ scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-7438
 scripts/remote_run.py a "ssh -p 23456 root@5.6.7.8"
 ```
 
+A job keeps the commit it started with. With `--update` it stops, saves its parts and
+continues with the newest commit of its branch.
+
 The machine needs `nvcc`, for example from an `nvidia/cuda` devel image. The script
 never stops a machine, so destroy it when the job is finished.
 

@@ -8,6 +8,9 @@ are remembered, and the search continues from the local checkpoint:
 
     scripts/remote_run.py a "ssh -p 23456 root@5.6.7.8"
 
+A job keeps the commit it started with. Add --update to change to the newest one,
+which must divide the search in the same way.
+
 Ctrl-C only stops watching. Run the command again to reattach.
 """
 
@@ -54,6 +57,14 @@ if [ -f {job}.exit ]; then echo exited $(cat {job}.exit)
 elif [ -f {job}.pid ] && tr '\\0' ' ' < /proc/$(cat {job}.pid)/cmdline 2>/dev/null |
      grep -q gpu-perft; then echo running
 else echo absent; fi
+"""
+
+# Stops the search. Its finished parts are already in the checkpoint, except for
+# those of the last few seconds.
+STOP = """
+cd ~/{dir} && pkill -P $(cat {job}.pid)
+for i in $(seq 30); do kill -0 $(cat {job}.pid) 2>/dev/null || exit 0; sleep 1; done
+echo "the search did not stop"; exit 1
 """
 
 START = """
@@ -149,7 +160,7 @@ class Job:
             sys.exit(f"job {self.name} is already being watched")
         self.checkpoint = args.dir / f"{self.name}.txt"
 
-        settings = args.dir / f"{self.name}.json"
+        settings = self.settings = args.dir / f"{self.name}.json"
         given = {"depth": args.depth, "parts": args.parts}
         if settings.exists():
             saved = json.loads(settings.read_text())
@@ -166,8 +177,8 @@ class Job:
             write_durably(settings, json.dumps(saved).encode() + b"\n")
         self.depth, self.parts = saved["depth"], saved["parts"]
         # Every machine runs the version that the job started with.
-        self.branch, self.commit = saved["branch"], saved["commit"]
-        self.directory = f"gpu-perft-{self.commit[:12]}"
+        self.saved = saved
+        self.use(saved["branch"], saved["commit"])
         first, _, last = self.parts.partition("-")
         self.range = range(int(first), int(last or first) + 1)
         self.done = (
@@ -175,6 +186,26 @@ class Job:
             if self.checkpoint.exists()
             else {}
         )
+
+    def use(self, branch: str, commit: str) -> None:
+        self.branch, self.commit = branch, commit
+        self.directory = f"gpu-perft-{commit[:12]}"
+
+    def update(self, machine: Machine, state: str) -> bool:
+        """Changes to the newest commit. False if the job already uses it."""
+        ref = f"refs/heads/{self.branch}"
+        commit = git("rev-parse", "--verify", ref).decode().strip()
+        if commit == self.commit:
+            return False
+        if state == "running":
+            print("stopping the search to update it")
+            machine.run(self.fill(STOP))
+        # Without this copy the new version would repeat the latest parts.
+        self.pull(machine)
+        self.saved["commit"] = commit
+        write_durably(self.settings, json.dumps(self.saved).encode() + b"\n")
+        self.use(self.branch, commit)
+        return True
 
     def fill(self, script: str, **more: str) -> str:
         return script.format(dir=self.directory, job=self.name, **more)
@@ -285,6 +316,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--depth", type=int)
     parser.add_argument("--parts", help="first and last part, such as 0-7438")
     parser.add_argument("--branch", default="m", help="for new jobs, m by default")
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="stop the search and continue it with the newest commit",
+    )
     parser.add_argument("--dir", type=Path, default=ROOT / "runs")
     parser.add_argument(
         "--interval", type=int, default=30, help="seconds between copies"
@@ -306,6 +342,8 @@ def main() -> int:
     machine = Machine(args.ssh, (args.dir / "known_hosts").resolve())
     try:
         state = machine.run(job.fill(STATE)).decode().split()
+        if args.update and job.update(machine, state[0]):
+            state = ["absent"]
         if state[0] == "running":
             print("the search is already running, reattaching")
         elif job.finished() == len(job.range):
