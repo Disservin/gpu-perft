@@ -219,6 +219,18 @@ its own parts and file, then combine the files:
 The last command also searches any parts that are still missing. Files made with a
 different plan are refused.
 
+[remote_run.py](scripts/remote_run.py) runs such a range on a rented machine over
+ssh. It checks out branch `m` there, builds it and copies the checkpoint to `runs/`
+every 30 seconds. If the machine is lost, the same job continues on the next one:
+
+```bash
+scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-7438
+scripts/remote_run.py a "ssh -p 23456 root@5.6.7.8"
+```
+
+The machine needs `nvcc`, for example from an `nvidia/cuda` devel image. The script
+never stops a machine, so destroy it when the job is finished.
+
 Run the GPU regression tests for totals and split mode with
 
 ```bash
