@@ -45,7 +45,17 @@ fi
 cd ~/{dir}
 git checkout -q -B {branch} {commit}
 command -v nvcc >/dev/null || {{ echo "no nvcc, use an nvidia/cuda devel image"; exit 1; }}
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF >/dev/null
+# Build for the GPUs of this machine, such as 120 for compute capability 12.0. If nvcc
+# finds none itself, it builds for an old default without an error.
+gpus=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d ' .' | sort -u) ||
+  gpus=
+case "$gpus" in
+  "" | *[!0-9$'\n']*) echo "nvidia-smi finds no usable GPU: $gpus"; exit 1 ;;
+esac
+gpus=$(echo "$gpus" | paste -sd ';')
+echo "building for compute capability $gpus"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES="$gpus" >/dev/null
 cmake --build build -j
 """
 

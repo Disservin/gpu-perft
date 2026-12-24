@@ -256,11 +256,12 @@ scripts/vast_run.py --max-price 0.35 --dry-run
 scripts/vast_run.py --max-price 0.35 --max-instances 4 --min-gpus 4
 ```
 
-The first command only shows the offers. The script waits if nothing is cheap enough,
-replaces lost machines and destroys those it no longer needs. Ctrl-C destroys all of
-them. If the script is killed, they keep running until it is started again. It needs
-the `vastai` command with an API key, and an ssh key that is registered there. Slices
-that `remote_run.py` is watching are skipped.
+The first command only shows the offers. Bids are 13% over the minimum, or as given with
+`--bid-margin`, but never over the limit. You pay what you bid. The script waits if
+nothing is cheap enough, replaces lost machines and destroys those it no longer needs.
+Ctrl-C destroys all of them. If the script is killed, they keep running until it is
+started again. It needs the `vastai` command with an API key, and an ssh key that is
+registered there. Slices that `remote_run.py` is watching are skipped.
 
 Run the GPU regression tests for totals and split mode with
 
