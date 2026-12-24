@@ -226,9 +226,15 @@ estimate, parts that stay too large hold 0.7% of the positions at startpos depth
 and 23% at depth 16. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.
 
 Levels finish from the top down, so tables take over the memory of finished ones.
-The tables with four and six plies left must not overflow then. A part where they
-do is searched again with separate tables. The level with five plies left is
-swept once per hash range if it does not fit.
+The tables with four and six plies left must not overflow then. The level with five
+plies left is swept once per hash range if it does not fit. If the table with six
+plies left overflows, the part is repeated with a larger one that takes memory from
+the level below. If that is not enough either, or with four plies left, the part is
+[divided](../src/parts.cpp) by another bit of the key and the counts of both halves
+are added. This does not change the plan. Separate tables are the last resort for
+parts with 28 bits or a single key. Startpos depth 16 has parts with many times more
+positions in the upper levels. Part 5 took 215 s with separate tables on an RTX 4090
+and takes 120 s in halves, of which failed attempts are a large share.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |

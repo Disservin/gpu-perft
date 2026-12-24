@@ -130,22 +130,16 @@ struct Node {
   std::vector<unsigned> parents;
 };
 
-} // namespace
-
-std::vector<KeyCube> plan_parts(const Board &board, int depth) {
-  const int plies = depth - kPlanDepth;
-  if (plies < 1)
-    return {KeyCube{}};
-  const Color side =
-      plies % 2 ? board.side_to_move : opposite(board.side_to_move);
-  const int own = (plies + 1) / 2;
-  const SoloMoves mover(board, side, own);
-  const double others =
-      SoloMoves(board, opposite(side), plies - own).total.back();
-
-  const auto &last = mover.keys[own];
-  std::vector<Parent> parents;
-  {
+// Divides sets of keys, based on what both sides can reach.
+class Planner {
+public:
+  Planner(const Board &board, int plies) {
+    const Color side =
+        plies % 2 ? board.side_to_move : opposite(board.side_to_move);
+    const int own = (plies + 1) / 2;
+    const SoloMoves mover(board, side, own);
+    const double others =
+        SoloMoves(board, opposite(side), plies - own).total.back();
     auto step = mover.steps.begin();
     for (const auto &k : mover.keys[own - 1]) {
       Parent parent{k.weight * others, {}};
@@ -154,33 +148,47 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
           parent.next.push_back(step->second);
       parents.push_back(std::move(parent));
     }
+    for (const auto &k : mover.keys[own])
+      all.keys.push_back({k.key, k.weight * others});
+    for (unsigned i = 0; i < parents.size(); ++i)
+      all.parents.push_back(i);
   }
 
-  std::vector<Node> open(1);
-  for (const auto &k : last)
-    open[0].keys.push_back({k.key, k.weight * others});
-  for (unsigned i = 0; i < parents.size(); ++i)
-    open[0].parents.push_back(i);
+  const Node &everything() const { return all; }
 
-  std::vector<KeyCube> done;
-  while (!open.empty()) {
-    Node node = std::move(open.back());
-    open.pop_back();
+  // The estimated positions at the division and one ply above.
+  std::pair<double, double> sizes(const Node &node) const {
     double divided = 0, above = 0;
-    double ones[kSideKeyBits]{};
-    for (const auto &k : node.keys) {
+    for (const auto &k : node.keys)
       divided += k.weight;
-      for (SideKey bits = k.key; bits; bits &= bits - 1)
-        ones[__builtin_ctzll(bits)] += k.weight;
-    }
     for (const unsigned i : node.parents)
       above += parents[i].weight;
-    if ((divided <= kMaxDivided && above <= kMaxAbove) ||
-        __builtin_popcountll(node.cube.mask) == kMaxCubeBits) {
-      node.cube.size = divided;
-      done.push_back(node.cube);
-      continue;
-    }
+    return {divided, above};
+  }
+
+  // The keys of a node that are also in the cube.
+  Node select(const Node &node, const KeyCube &cube) const {
+    Node part;
+    part.cube = cube;
+    for (const auto &k : node.keys)
+      if (cube.contains(k.key))
+        part.keys.push_back(k);
+    for (const unsigned i : node.parents)
+      if (std::any_of(parents[i].next.begin(), parents[i].next.end(),
+                      [&](SideKey k) { return cube.contains(k); }))
+        part.parents.push_back(i);
+    return part;
+  }
+
+  // Both halves of a node, or nothing if it cannot be divided.
+  std::vector<Node> halves(const Node &node) const {
+    const auto [divided, above] = sizes(node);
+    if (__builtin_popcountll(node.cube.mask) == kMaxCubeBits)
+      return {};
+    double ones[kSideKeyBits]{};
+    for (const auto &k : node.keys)
+      for (SideKey bits = k.key; bits; bits &= bits - 1)
+        ones[__builtin_ctzll(bits)] += k.weight;
 
     // Parents that would be needed on both sides of each bit.
     double both[kSideKeyBits]{};
@@ -210,24 +218,42 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
         best_cost = cost;
       }
     }
-    if (best < 0) { // a single key
+    std::vector<Node> result;
+    if (best >= 0) // otherwise a single key
+      for (const SideKey value : {0, 1})
+        result.push_back(
+            select(node, {node.cube.mask | SideKey(1) << best,
+                          node.cube.value | value << best, 0}));
+    return result;
+  }
+
+private:
+  std::vector<Parent> parents;
+  Node all;
+};
+
+} // namespace
+
+std::vector<KeyCube> plan_parts(const Board &board, int depth) {
+  const int plies = depth - kPlanDepth;
+  if (plies < 1)
+    return {KeyCube{}};
+  const Planner planner(board, plies);
+  std::vector<Node> open{planner.everything()};
+  std::vector<KeyCube> done;
+  while (!open.empty()) {
+    Node node = std::move(open.back());
+    open.pop_back();
+    const auto [divided, above] = planner.sizes(node);
+    std::vector<Node> halves;
+    if (divided > kMaxDivided || above > kMaxAbove)
+      halves = planner.halves(node);
+    if (halves.empty()) {
       node.cube.size = divided;
       done.push_back(node.cube);
-      continue;
     }
-    for (const SideKey value : {0, 1}) {
-      Node half;
-      half.cube = {node.cube.mask | SideKey(1) << best,
-                   node.cube.value | value << best, 0};
-      for (const auto &k : node.keys)
-        if (half.cube.contains(k.key))
-          half.keys.push_back(k);
-      for (const unsigned i : node.parents)
-        if (std::any_of(parents[i].next.begin(), parents[i].next.end(),
-                        [&](SideKey k) { return half.cube.contains(k); }))
-          half.parents.push_back(i);
+    for (Node &half : halves)
       open.push_back(std::move(half));
-    }
   }
 
   // Neighbours are alike. A random order gives useful estimates of the time
@@ -239,6 +265,19 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
     return place(a) < place(b);
   });
   return done;
+}
+
+std::vector<KeyCube> split_part(const Board &board, int depth,
+                                const KeyCube &part) {
+  const int plies = depth - kPlanDepth;
+  if (plies < 1)
+    return {};
+  const Planner planner(board, plies);
+  std::vector<KeyCube> result;
+  for (const Node &half :
+       planner.halves(planner.select(planner.everything(), part)))
+    result.push_back(half.cube);
+  return result;
 }
 
 std::uint64_t plan_fingerprint(const std::vector<KeyCube> &parts) {

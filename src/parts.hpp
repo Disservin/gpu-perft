@@ -18,6 +18,12 @@ constexpr int kMaxCubeBits = 28;
 // are estimates and affect only the speed. Every machine gets the same result.
 std::vector<KeyCube> plan_parts(const Board &board, int depth);
 
+// Divides one part further if a device cannot hold it. Both halves together
+// count the same paths as the part, so the plan stays valid. Returns nothing if
+// the part has all bits or a single key.
+std::vector<KeyCube> split_part(const Board &board, int depth,
+                                const KeyCube &part);
+
 // Identifies a plan.
 std::uint64_t plan_fingerprint(const std::vector<KeyCube> &parts);
 

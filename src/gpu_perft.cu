@@ -480,9 +480,11 @@ struct Workspace {
   //   |        3 plies left         | 4 plies left |
   //
   // This works if the tables with 4 and 6 plies left do not overflow. Otherwise
-  // TableOverflow ends the search and it has to be repeated with separate
-  // tables.
-  void overlap_tables(bool overlap) {
+  // TableOverflow ends the search and it has to be repeated. `six` is the share
+  // of the table with 6 plies left. A larger one leaves less for 5 plies, which
+  // then takes more sweeps. The last resort is separate tables.
+  static constexpr double kSix = 0.27, kLargeSix = 0.47;
+  void overlap_tables(bool overlap, double six = kSix) {
     overlapping = overlap;
     const auto place = [&](int level, double first, double last) {
       const auto at = [&](double x) {
@@ -493,7 +495,9 @@ struct Workspace {
                             capacity);
     };
     if (overlap) {
-      const double six = levels > 3 ? 0.27 : 0, four = 0.63;
+      constexpr double four = 0.63;
+      if (levels <= 3)
+        six = 0;
       place(3, 0, six);
       place(2, six, four);
       place(1, four, 1);
@@ -532,7 +536,9 @@ struct Workspace {
 };
 
 // A planned part does not fit into overlapping tables.
-struct TableOverflow {};
+struct TableOverflow {
+  int depth; // plies left in the table that is full
+};
 
 // Traverses the tree depth first in batches. Copies continue one level deeper.
 struct Search {
@@ -827,7 +833,7 @@ private:
       const unsigned room = shared.limit - shared.count;
       if (room < shared.limit / 32) {
         if (ws.overlapping && !may_overflow(depth))
-          throw TableOverflow{};
+          throw TableOverflow{depth - 1};
         complete = false;
         drain(depth);
         start_table(depth, n, false);
@@ -960,7 +966,7 @@ public:
     ws.worker = index;
   }
 
-  void select_part(const KeyCube &cube) { ws.select_part(cube, config.timing); }
+  void select_part(const KeyCube &cube) { part = cube; }
   void select_range(const HashRange &range) { ws.share.range = range; }
 
   // Returns one count per board if split and a single one otherwise.
@@ -969,24 +975,41 @@ public:
       throw std::overflow_error("too many roots");
     if (!ws.planned)
       return search(boards);
-    // Repeat the few parts that are too large. Give up on overlapping if they
-    // are not few.
-    ++parts;
-    if (4 * overflows < parts + 8) {
-      ws.overlap_tables(true);
+    return {run_part(boards, part)};
+  }
+
+private:
+  // Repeats parts that are too large, first with a larger table for 6 plies
+  // left and then in halves, which repeats only the plies above the division.
+  // Separate tables can take ten times as long, so they are the last resort.
+  NodeCount run_part(const std::vector<Board> &boards, const KeyCube &cube,
+                     double six = Workspace::kSix) {
+    ws.select_part(cube, config.timing);
+    for (;;) {
+      ws.overlap_tables(true, six);
       try {
-        return search(boards);
-      } catch (const TableOverflow &) {
-        ++overflows;
+        return search(boards).front();
+      } catch (const TableOverflow &full) {
+        if (config.timing)
+          std::cerr << "table with " << full.depth << " plies left is full\n";
+        if (full.depth != 6 || six == Workspace::kLargeSix)
+          break;
+        six = Workspace::kLargeSix;
       }
+    }
+    if (const auto halves = split_part(boards.front(), depth, cube);
+        !halves.empty()) {
+      NodeCount total = 0;
+      for (const KeyCube &half : halves)
+        add_nodes(total, run_part(boards, half, six));
+      return total;
     }
     if (ws.progress)
       ws.progress->add_oversized();
     ws.overlap_tables(false);
-    return search(boards);
+    return search(boards).front();
   }
 
-private:
   std::vector<NodeCount> search(const std::vector<Board> &boards) {
     ws.reset();
     Search traversal(ws);
@@ -1043,7 +1066,7 @@ private:
   int depth;
   const GpuConfig &config;
   bool split;
-  unsigned parts = 0, overflows = 0;
+  KeyCube part;
   Workspace ws;
 };
 
