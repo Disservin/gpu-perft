@@ -241,10 +241,21 @@ are repeated. Separate tables remain for ranges that are still too large.
 | Part 5, divided by key | 215 s | 74 s |
 | Part 7, two hash ranges | over 16 min | under 85 s |
 
-From depth 16 a sixth table merges positions with eight plies left. Otherwise many
-batches expand the same ones, and the table below fills up with repeated positions.
-It took part 11 from 35 to 19 s and part 8 from 20 to 15 s, including about 5 s of
-startup and planning. `--timing` prints the time spent on filling each table.
+From depth 16 two more tables merge positions with eight and nine plies left.
+Otherwise many batches expand the same ones, and the table below fills up with
+repeated positions. The level with nine plies left has at most 96 million positions
+and usually fits, so the next one can be swept in hash ranges. This matters most for
+parts with few key bits, which need many positions of the upper levels.
+
+| Startpos D16 on an RTX 4090 | Five tables | Seven tables |
+| --- | ---: | ---: |
+| Part 8 | 20 s | 14 s |
+| Part 11 | 35 s | 19 s |
+| Part 17 | over 200 s | 63 s |
+| Part 20 | 83 s | 49 s |
+
+These times include about 5 s of startup and planning, which a long run needs once.
+`--timing` prints the time spent on filling each table.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |
 | --- | ---: | ---: | ---: | ---: |
