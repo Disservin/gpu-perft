@@ -108,6 +108,11 @@ depth 9, 29% for Kiwipete depth 7 and 48% for Position 3 depth 10. Each warp
 collects them in shared memory and drains them together, so lanes with few
 moves do not idle.
 
+After 14 random plies from startpos 17% of moves are irregular. Making them took 30
+to 43% of the time of two startpos depth 16 parts. Pawns, bishops and queens that
+capture a pawn attacking them used to be irregular as well. They only need a
+correction by one, which saves about 4% at depth 16.
+
 `count_replies` has no loop over pieces. Two sliders never reach the same
 square in one direction, so the population count of a directional fill is the
 exact number of moves. Full adders combine the sets before counting bits.
@@ -366,7 +371,13 @@ through totals download. Process wall time also includes CLI startup.
 | 3. Speed up the queue producer | It takes about 0.12 s of startpos D9. Its scattered 4-byte writes cost about 0.045 s. | Lower uncached time with the same totals. |
 | 4. Cheaper table inserts | Tables account for about a quarter of startpos D11. Each insert touches several random cache lines. | Lower traversal time at depth 10 and 11 with full position comparison kept. |
 
-Three ideas were measured and rejected. Carrying incomplete rounds of irregular
+Fewer irregular moves do not help if the tests for them need more registers. Counting
+moves that only change the king's own replies in bulk left 15% fewer, and the same
+for moves along the line of a blocked slider 5% fewer. Neither gained anything
+beyond noise over the pawn correction. Computing the legal moves earlier to keep
+fewer sets alive did not gain either.
+
+Three more ideas were measured and rejected. Carrying incomplete rounds of irregular
 moves into the next batch cost 3%. Coalescing the queue writes gained 3% for
 uncached startpos but lost 7% for Kiwipete, because it separates siblings.
 Smaller register limits changed nothing beyond noise.

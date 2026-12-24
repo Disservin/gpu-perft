@@ -181,8 +181,6 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
   const Bitboard front_two = ((single & kRank6) >> 8) & us;
   Axes blocking = slides.axes();
   blocking.file |= front | front_two;
-  blocking.up |= hit_left;
-  blocking.down |= hit_right;
 
   SquareValues value;
   {
@@ -247,6 +245,10 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
     const int captures = popcount(right_ok) + popcount(left_ok);
     regular += popcount(one_ok | two_ok) + captures;
     total += 16 * captures;
+    // A captured pawn that could take ours was counted as losing that capture
+    // twice.
+    total += popcount((right_ok >> 9) & hit_left) +
+             popcount((left_ok >> 7) & hit_right);
     total += value.sum(one_ok >> 8) + value.sum(two_ok >> 16) +
              value.sum(right_ok >> 9) + value.sum(left_ok >> 7);
     total -=
@@ -316,6 +318,8 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
     regular += count;
     total +=
         count * value.at(square) + 16 * popcount(good & them) - value.sum(good);
+    total += popcount(good & (((from & hit_left) << 9) |
+                              ((from & hit_right) << 7)));
     emit_piece_moves(square, to & ~good, them, emit);
   }
   return total + regular * pass;
