@@ -33,7 +33,7 @@ measured. How they were estimated is described below the tables.
 | 10 | 1.74 s | 1.11 s | 0.968 s | 2.58 s | *~0.8 s (est.)* |
 | 11 | 14.2 s | 11.0 s | 9.91 s | *~26 s (est.)* | *~7 s (est.)* |
 | 12 | 154 s | 119 s | 107 s | *~320 s (est.)* | 79.7 s |
-| 13 | 25 min | *~18 min (est.)* | *~16 min (est.)* | *~47 min (est.)* | *~12 min (est.)* |
+| 13 | 25 min | *~17 min (est.)* | *~16 min (est.)* | *~47 min (est.)* | *~12 min (est.)* |
 
 The same as speeds, where *(est.)* again marks estimates:
 
@@ -44,20 +44,23 @@ The same as speeds, where *(est.)* again marks estimates:
 | 10 | 69,352,859,712,417 | 39.9 tnps | 62.3 tnps | 71.7 tnps | 26.9 tnps | *~90 tnps (est.)* |
 | 11 | 2,097,651,003,696,806 | 148 tnps | 190 tnps | 212 tnps | *~80 tnps (est.)* | *~300 tnps (est.)* |
 | 12 | 62,854,969,236,701,747 | 409 tnps | 530 tnps | 587 tnps | *~200 tnps (est.)* | 789 tnps |
-| 13 | 1,981,066,775,000,396,239 | 1335 tnps | *~1800 tnps (est.)* | *~2000 tnps (est.)* | *~700 tnps (est.)* | *~2800 tnps (est.)* |
+| 13 | 1,981,066,775,000,396,239 | 1335 tnps | *~1900 tnps (est.)* | *~2100 tnps (est.)* | *~700 tnps (est.)* | *~2800 tnps (est.)* |
 
 - RTX 4090: 24 GB. Depth 11 is a median of three runs, depths 12 and 13 are single
   runs, and depths 8 to 10 are described [below](#without-tt). They come from
   different commits. Only depths 11 and 12 include the merging of queued moves, and
   they were measured while the machine ran slower than for the other rows.
   See the [comparison](docs/architecture.md#performance-baseline) of both versions.
-- RTX 5090: 32 GB, 520 W power limit. Single runs.
-- RTX PRO 6000 Blackwell: 96 GB, 600 W power limit. Single runs.
+- RTX 5090: 32 GB, 520 W power limit. Single runs of commit `5a26a3a`, from before
+  the merging of queued moves.
+- RTX PRO 6000 Blackwell: 96 GB, 600 W power limit. Single runs of commit
+  `5a26a3a`, from before the merging of queued moves.
 - GH200: 120 GB (sm_90). Single runs from before the merging of queued moves.
-- *(est.)*: depth 13 scales each depth 12 time by the growth on the RTX 4090, about
-  9 times. The other GH200 values scale the RTX 4090 times by the ratios at the
-  measured depths and assume that four GPUs divide the work perfectly. Those for four
-  GPUs at depths 8 and 9 are the least certain, since startup dominates them.
+- *(est.)*: depth 13 scales each depth 12 time by 8.8, the growth on the RTX 4090
+  before the merging of queued moves (169 s to 25 min). The other GH200 values
+  scale the RTX 4090 times by the ratios at the measured depths and assume that four
+  GPUs divide the work perfectly. Those for four GPUs at depths 8 and 9 are the least
+  certain, since startup dominates them.
 
 ### Other positions
 
