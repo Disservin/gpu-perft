@@ -86,6 +86,12 @@ int main(int argc, char **argv) {
           std::printf("packing changes %s\n", board_to_fen(board).c_str());
           return 1;
         }
+        const CompactPosition compact = CompactPosition::pack(p);
+        if (!(compact.board() == PackedBoard::pack(p)) ||
+            compact.root != p.root) {
+          std::printf("compacting changes %s\n", board_to_fen(board).c_str());
+          return 1;
+        }
         int expected = 0;
         for (int i = 0; i < n; ++i)
           expected += count_legal_moves(make_move(board, moves[i]));

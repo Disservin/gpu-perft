@@ -182,6 +182,104 @@ struct Positions {
   }
 };
 
+// Moves the bits selected by a mask to the low end and back, like the pext and
+// pdep instructions. See Hacker's Delight, 7-4 and 7-5. Several words can share
+// the work of preparing the mask.
+class BitPacker {
+  unsigned mask, moved[5];
+
+public:
+  GPU_PERFT_HD_INLINE explicit BitPacker(unsigned mask) : mask(mask) {
+    unsigned rest = mask, gaps = ~mask << 1;
+    for (int i = 0; i < 5; ++i) {
+      unsigned odd = gaps ^ (gaps << 1);
+      odd ^= odd << 2;
+      odd ^= odd << 4;
+      odd ^= odd << 8;
+      odd ^= odd << 16;
+      moved[i] = odd & rest;
+      rest = (rest ^ moved[i]) | (moved[i] >> (1 << i));
+      gaps &= ~odd;
+    }
+  }
+  GPU_PERFT_HD_INLINE unsigned pack(unsigned x) const {
+    x &= mask;
+    for (int i = 0; i < 5; ++i) {
+      const unsigned part = x & moved[i];
+      x = (x ^ part) | (part >> (1 << i));
+    }
+    return x;
+  }
+  GPU_PERFT_HD_INLINE unsigned unpack(unsigned x) const {
+    for (int i = 5; i-- > 0;)
+      x = (x & ~moved[i]) | ((x << (1 << i)) & moved[i]);
+    return x & mask;
+  }
+};
+
+// A board of 24 bytes and its path count, as kept in shared tables. Packing
+// takes a few hundred operations, so only these large arrays use it.
+//
+// The planes of PackedBoard keep only the bits of occupied squares, of which
+// there are at most 32. The pawn that can be captured en passant has code 0,
+// which replaces the mark on the square behind it. Equal boards have equal
+// words. Everything is aligned to 4 bytes to avoid padding.
+struct CompactPosition {
+  unsigned occupied[2];
+  unsigned planes[4];
+  unsigned root;
+
+  GPU_PERFT_HD_INLINE static CompactPosition pack(const Position &p) {
+    const PackedBoard board = PackedBoard::pack(p);
+    const Bitboard all = board.a | board.b | board.c;
+    const Bitboard pawn = (board.white & ~all) >> 8;
+    const unsigned low = unsigned(all), high = unsigned(all >> 32);
+    const BitPacker first(low), second(high);
+    const int shift = popcount(low);
+    const auto squeeze = [&](Bitboard plane) {
+      return first.pack(unsigned(plane)) |
+             unsigned(Bitboard(second.pack(unsigned(plane >> 32))) << shift);
+    };
+    return {{low, high},
+            {squeeze(board.a ^ pawn), squeeze(board.b), squeeze(board.c),
+             squeeze(board.white)},
+            p.root};
+  }
+
+  GPU_PERFT_HD_INLINE PackedBoard board() const {
+    const Bitboard all = Bitboard(occupied[1]) << 32 | occupied[0];
+    const BitPacker first(occupied[0]), second(occupied[1]);
+    const int shift = popcount(occupied[0]);
+    const auto spread = [&](unsigned plane) {
+      return Bitboard(second.unpack(unsigned(Bitboard(plane) >> shift))) << 32 |
+             first.unpack(plane);
+    };
+    const Bitboard a = spread(planes[0]), b = spread(planes[1]),
+                   c = spread(planes[2]);
+    const Bitboard pawn = all & ~(a | b | c);
+    return {a | pawn, b, c, spread(planes[3]) | (pawn << 8)};
+  }
+
+  GPU_PERFT_HD_INLINE bool same_board(const CompactPosition &o) const {
+    return !((occupied[0] ^ o.occupied[0]) | (occupied[1] ^ o.occupied[1]) |
+             (planes[0] ^ o.planes[0]) | (planes[1] ^ o.planes[1]) |
+             (planes[2] ^ o.planes[2]) | (planes[3] ^ o.planes[3]));
+  }
+};
+static_assert(sizeof(CompactPosition) == 28);
+
+// Positions as they lie in a shared table
+struct CompactPositions {
+  CompactPosition *data = nullptr;
+
+  GPU_PERFT_HD_INLINE Position get(std::size_t i) const {
+    return data[i].board().unpack(data[i].root);
+  }
+  GPU_PERFT_HD_INLINE CompactPositions operator+(std::size_t n) const {
+    return {data + n};
+  }
+};
+
 // Piece sets of both colors, read from the planes. Queens slide both ways.
 struct PieceSets {
   Bitboard all, pawns, knights, straights, diagonals, kings;

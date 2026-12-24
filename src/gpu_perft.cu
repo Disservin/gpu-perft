@@ -226,7 +226,7 @@ struct SharedTable {
   // For --timing
   double searched = 0;
   int fills = 0;
-  PositionBuffer dense;
+  Buffer<CompactPosition> dense;
   Buffer<Total> slots;
   Buffer<unsigned> used;
 
@@ -278,7 +278,7 @@ struct SharedTable {
   }
 
   // Bytes per position including its slots.
-  static constexpr size_t entry_bytes = Positions::bytes + 2 * sizeof(Total);
+  static constexpr size_t entry_bytes = sizeof(CompactPosition) + 2 * sizeof(Total);
 
   // Uses given memory instead of allocating any.
   void place(char *memory, size_t bytes, unsigned batch) {
@@ -287,11 +287,9 @@ struct SharedTable {
     if (size < batch)
       throw std::runtime_error("insufficient GPU memory for a planned search");
     limit = maximum = unsigned(size);
-    // In order of alignment
-    dense.boards.borrow(reinterpret_cast<PackedBoard *>(memory), size);
-    slots.borrow(reinterpret_cast<Total *>(dense.boards.data + size), 2 * size);
-    dense.roots.borrow(reinterpret_cast<unsigned *>(slots.data + slots.size),
-                       size);
+    slots.borrow(reinterpret_cast<Total *>(memory), 2 * size);
+    dense.borrow(reinterpret_cast<CompactPosition *>(slots.data + slots.size),
+                 size);
     if (!used.data)
       used.allocate(1);
   }
@@ -324,6 +322,7 @@ struct Workspace {
   Buffer<unsigned> moves;
   PositionBuffer storage; // one batch of roots, then the levels below
   PositionBuffer scratch;
+  PositionBuffer unpacked; // one batch from a shared table
   Buffer<Total> table;
   Buffer<unsigned> order;
   // Tables for the last merged levels, the deepest one first.
@@ -383,6 +382,8 @@ struct Workspace {
       scratch.allocate(capacity);
       table.allocate(2ull * capacity);
     }
+    if (planned || wants_tables(depth, config, split, queue))
+      unpacked.allocate(QueuedMove::max_parents);
     if (planned)
       reserve_tables(depth);
     else if (wants_tables(depth, config, split, queue))
@@ -731,19 +732,32 @@ private:
     SharedTable &shared = *table_at(depth);
     if (!shared.count)
       return;
-    if (!ws.queue) {
-      count_leaves(shared.dense.view(), shared.count, 2);
-      return;
-    }
+    const CompactPositions input{shared.dense.data};
     Search next = *this;
     // The table already left out what belongs to other workers.
     if (depth - 1 == share_depth)
       next.share_depth = -1;
-    next.visit(shared.dense.view(), shared.count, depth - 1);
+    if (table_at(depth - 1)) {
+      next.collect_children(input, shared.count, depth - 1);
+      return;
+    }
+    // The last level is counted.
+    const unsigned batch = QueuedMove::max_parents;
+    for (unsigned start = 0; start < shared.count; start += batch) {
+      const unsigned n = std::min(batch, shared.count - start);
+      const Positions unpacked = ws.unpacked.view();
+      unpack_positions<<<blocks_for(n), kSimpleBlock>>>(input + start, n,
+                                                        unpacked);
+      check_launch("unpack positions");
+      if (ws.queue)
+        count_queued(unpacked, n);
+      else
+        count_leaves(unpacked, n, 2);
+    }
   }
 
   // Lists the parents group by group.
-  void sort_parents(Positions input, unsigned n) {
+  template <class Input> void sort_parents(Input input, unsigned n) {
     if (ws.order.size < n)
       ws.order.allocate(n);
     Buffer<unsigned> groups(kGroups);
@@ -761,7 +775,8 @@ private:
 
   // Expands parents into the shared table and drains it whenever it is full.
   // `kept` is the fraction of children in the wanted range.
-  void insert_children(Positions input, const unsigned *order, unsigned n,
+  template <class Input>
+  void insert_children(Input input, const unsigned *order, unsigned n,
                        int depth, const HashRange &wanted, double kept) {
     SharedTable &shared = *table_at(depth);
     for (unsigned done = 0; done < n;) {
@@ -781,7 +796,7 @@ private:
           std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
-          input, order, done, chunk, shared.dense.view(), shared.slots.data,
+          input, order, done, chunk, shared.dense.data, shared.slots.data,
           unsigned(shared.slots.size), shared.used.data, wanted,
           ws.filter(depth - 1));
       check_launch("collect shared positions");
@@ -801,7 +816,8 @@ private:
   // Collects an upper level of a planned part. If it does not fit, sweep the
   // parents once per hash range. The first range shows how wide the others may
   // be.
-  void collect_planned(Positions input, unsigned n, int depth) {
+  template <class Input>
+  void collect_planned(Input input, unsigned n, int depth) {
     SharedTable &shared = *table_at(depth);
     if (!shared.started)
       start_table(depth, n, complete);
@@ -836,7 +852,8 @@ private:
   // likely to overflow it, the last level takes the parents in groups with few
   // common children. Levels above sweep the parents once per partition, chosen
   // so that the level below can group them in turn.
-  void collect_children(Positions input, unsigned n, int depth) {
+  template <class Input>
+  void collect_children(Input input, unsigned n, int depth) {
     constexpr double max_partitions = 64;
     SharedTable &shared = *table_at(depth);
     const HashRange range =

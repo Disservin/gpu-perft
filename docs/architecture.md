@@ -40,7 +40,7 @@ flowchart TD
 | --- | --- |
 | `main.cpp`, `perft.cpp`, `chess.cpp` | Command line, choice of CPU or GPU, FEN |
 | `chess_attacks.hpp`, `chess_movegen.hpp` | Attack sets, pins and checks, legal moves |
-| `chess_position.hpp` | The board that kernels work on and its 32-byte form in memory |
+| `chess_position.hpp` | The board that kernels work on and its two forms in memory |
 | `chess_leaf.hpp`, `chess_bulk.hpp` | Counting one and two plies without a move list |
 | `gpu_expand.hpp`, `gpu_merge.hpp`, `gpu_count.hpp` | Kernels |
 | `side_key.hpp`, `parts.cpp` | Planning the parts of deep searches |
@@ -63,8 +63,8 @@ All `chess_*` headers run on both the CPU and the GPU.
    codes hold the state: a rook that may still castle has a code of its own,
    and the en passant square is empty but white. A separate array holds a
    32-bit path weight or root index for each board. Kernels unpack both into a
-   `Position` with explicit state. Packed generation mirrors ranks and swaps colors so the moving
-   side always plays as White. Castling and en passant follow the same
+   `Position` with explicit state. Packed generation mirrors ranks and swaps
+   colors so the moving side always plays as White. Castling and en passant follow the same
    transformation. Move clocks do not affect perft.
 3. **Expand a batch.** Each GPU thread generates legal moves for a parent.
    A warp scans its 32 move counts and reserves output space with one
@@ -129,8 +129,12 @@ again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
 up, so it cannot overflow. A full table drains, and the tables drain from the
 top at the end. Each is allocated on first use and
-sized from the number of parents, up to 2^27 positions (6.5 GiB) and subject to
-free memory. Tables live for one search. Cached NPS therefore measures all
+sized from the number of parents, up to 2^27 positions (5.5 GiB) and subject to
+free memory. A `CompactPosition` in a table takes 28 bytes, of which 24 are the
+board: the occupied squares, then four bits for each piece. Its slots take 16
+more. Positions leaving the last table are unpacked in batches before they are
+counted, because counting reads each parent many times. Tables live for one
+search. Cached NPS therefore measures all
 represented paths, including repeated positions.
 
 Some levels have more unique positions than their table holds. Splitting them

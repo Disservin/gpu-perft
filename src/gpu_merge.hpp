@@ -179,14 +179,16 @@ __device__ __forceinline__ unsigned waiting_group(const Position &p) {
   return (high << 6) | (unsigned(waiting_hash(p)) & 63);
 }
 
-__global__ void count_groups(Positions input, unsigned n, unsigned *groups) {
+template <class Input>
+__global__ void count_groups(Input input, unsigned n, unsigned *groups) {
   const unsigned i = global_index();
   if (i < n)
     atomicAdd(groups + waiting_group(input.get(i)), 1u);
 }
 
 // `groups` holds the first free place of each group.
-__global__ void order_groups(Positions input, unsigned n, unsigned *groups,
+template <class Input>
+__global__ void order_groups(Input input, unsigned n, unsigned *groups,
                              unsigned *order) {
   const unsigned i = global_index();
   if (i < n)
@@ -197,16 +199,16 @@ __global__ void order_groups(Positions input, unsigned n, unsigned *groups,
 
 // Slots hold the index of a representative plus one in the low word and other
 // bits of its hash in the high word. Most lookups of a different position then
-// end without reading its board. Path counts live next to the boards in an
-// array of their own.
+// end without reading its board.
 //
 // The representatives in `dense` stay valid until the host drains the table. A
 // busy slot is skipped to avoid waiting on another lane of the same warp.
 __device__ __forceinline__ void insert_shared(const Position &p,
-                                              Positions dense, Total *slots,
-                                              unsigned size, unsigned *used) {
+                                              CompactPosition *dense,
+                                              Total *slots, unsigned size,
+                                              unsigned *used) {
   constexpr Total busy = 0xffffffffULL;
-  const PackedBoard board = PackedBoard::pack(p);
+  const CompactPosition entry = CompactPosition::pack(p);
   const Total hash = position_hash(p);
   const unsigned tag = unsigned(hash >> 32);
   // Scales the hash to a table of any size.
@@ -217,21 +219,19 @@ __device__ __forceinline__ void insert_shared(const Position &p,
     if (!old &&
         slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
       const unsigned dst = atomicAdd(used, 1u);
-      dense.boards[dst] = board;
-      dense.roots[dst] = p.root;
+      dense[dst] = entry;
       slot.store(Total(tag) << 32 | (dst + 1), cuda::memory_order_release);
       return;
     }
     if (old == busy || unsigned(old >> 32) != tag)
       continue;
-    const unsigned match = unsigned(old) - 1;
-    if (!(board == dense.boards[match]))
+    CompactPosition &match = dense[unsigned(old) - 1];
+    if (!entry.same_board(match))
       continue;
     // If the count would overflow, another slot takes over.
-    unsigned &count = dense.roots[match];
-    unsigned paths = count;
+    unsigned paths = match.root;
     while (paths <= ~0u - p.root) {
-      const unsigned seen = atomicCAS(&count, paths, paths + p.root);
+      const unsigned seen = atomicCAS(&match.root, paths, paths + p.root);
       if (seen == paths)
         return;
       paths = seen;
@@ -241,9 +241,10 @@ __device__ __forceinline__ void insert_shared(const Position &p,
 
 // Expands parents straight into a shared table, keeping children in a range.
 // `order` may be null.
+template <class Input>
 __global__ void __launch_bounds__(256, 2)
-    expand_into(Positions input, const unsigned *order, unsigned first,
-                unsigned n, Positions dense, Total *slots, unsigned size,
+    expand_into(Input input, const unsigned *order, unsigned first, unsigned n,
+                CompactPosition *dense, Total *slots, unsigned size,
                 unsigned *used, HashRange range, KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
@@ -255,6 +256,18 @@ __global__ void __launch_bounds__(256, 2)
     if ((everything || range.contains(child)) && filter.contains(child))
       insert_shared(child, dense, slots, size, used);
   });
+}
+
+// Prepares a batch from a shared table for counting, which reads every parent
+// many times.
+__global__ void unpack_positions(CompactPositions input, unsigned n,
+                                 Positions output) {
+  const unsigned i = global_index();
+  if (i >= n)
+    return;
+  const CompactPosition p = input.data[i];
+  output.boards[i] = p.board();
+  output.roots[i] = p.root;
 }
 
 } // namespace gpu_perft

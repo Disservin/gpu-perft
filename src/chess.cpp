@@ -69,6 +69,9 @@ const char *parse_fields(std::string_view fen, Board &board) {
   }
 
   update_occupancy(board);
+  // Packed boards rely on this.
+  if (popcount(board.occupied_all) > 32)
+    return "More than 32 pieces in FEN";
 
   // Drop rights without a king and rook at home, and an occupied target square.
   for (int side = 0; side < kColors; ++side) {
