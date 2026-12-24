@@ -130,9 +130,9 @@ again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
 up, so it cannot overflow. A full table drains, and the tables drain from the
 top at the end. Each is allocated on first use and
-sized from the number of parents, up to 2^27 positions (5.5 GiB) and subject to
+sized from the number of parents, up to 2^27 positions (5 GiB) and subject to
 free memory. A `CompactPosition` in a table takes 28 bytes, of which 24 are the
-board: the occupied squares, then four bits for each piece. Its slots take 16
+board: the occupied squares, then four bits for each piece. Its slots take 12
 more. Positions leaving the last table are unpacked in batches before they are
 counted, because counting reads each parent many times. Tables live for one
 search. Cached NPS therefore measures all
@@ -262,6 +262,11 @@ or more bits at depth 16 it leaves about 90% of the moves and costs more than it
 saves. A few batches of each large table are queued both ways to decide. Parts 0 to
 59 of depth 16 took 1,311 s with this and the reuse of finished tables, against
 1,495 s before.
+
+Searching two parts together that differ in one key bit was measured and rejected.
+They share little of the upper levels, so pairs of depth 16 took only 2 to 4% less
+time than both parts alone. Larger parts for devices with more memory would gain
+equally little.
 `--timing` prints the time spent on filling each table.
 
 | Startpos, one run each | Parts | Time | Positions with three plies left | Distinct |

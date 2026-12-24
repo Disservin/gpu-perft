@@ -285,9 +285,10 @@ struct SharedTable {
     started = false;
   }
 
-  // Bytes per position including its slots.
+  // Bytes per position including its slots. Three slots for two positions keep
+  // lookups short, since most end at the hash bits in the slot.
   static constexpr size_t entry_bytes =
-      sizeof(CompactPosition) + 2 * sizeof(Total);
+      sizeof(CompactPosition) + 3 * sizeof(Total) / 2;
 
   // Uses given memory instead of allocating any.
   void place(char *memory, size_t bytes, unsigned batch) {
@@ -297,8 +298,8 @@ struct SharedTable {
       throw std::runtime_error("insufficient GPU memory for a planned search");
     limit = maximum = unsigned(size);
     dense.borrow(reinterpret_cast<CompactPosition *>(memory), size);
-    slots.borrow(reinterpret_cast<Total *>(memory + bytes) - 2 * size,
-                 2 * size);
+    slots.borrow(reinterpret_cast<Total *>(memory + bytes) - size * 3 / 2,
+                 size * 3 / 2);
     if (!used.data)
       used.allocate(1);
   }
@@ -310,7 +311,7 @@ struct SharedTable {
     slots.release();
     limit = 0;
     dense.allocate(size);
-    slots.allocate(2ull * size);
+    slots.allocate(size * 3ull / 2);
     used.allocate(1);
     limit = size;
   }

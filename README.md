@@ -292,7 +292,7 @@ All representatives contribute to the total. A table drains before another
 batch could exceed its capacity and at search completion.
 
 Tables are allocated on first use and sized from the search. Each may take up
-to 176 MiB through depth 7, 1.38 GiB at depth 8 and 5.5 GiB beyond. Depth 10 uses
+to 160 MiB through depth 7, 1.25 GiB at depth 8 and 5 GiB beyond. Depth 10 uses
 two tables, depth 11 three and greater depths four. Allocations shrink according to
 available memory. No results persist between runs.
 
