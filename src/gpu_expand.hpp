@@ -86,6 +86,11 @@ struct MoveWindow {
     const unsigned word = words[((index - first) >> 1) * blockDim.x];
     return Move(word >> ((index & 1) * 16));
   }
+  __device__ __forceinline__ void set(unsigned index, Move m) const {
+    unsigned &word = words[((index - first) >> 1) * blockDim.x];
+    const unsigned shift = (index & 1) * 16;
+    word = (word & ~(0xffffu << shift)) | (unsigned(m.value) << shift);
+  }
 };
 
 // Calls `visit` with every child of a packed position.

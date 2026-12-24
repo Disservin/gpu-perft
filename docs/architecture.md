@@ -122,8 +122,9 @@ with 400 continuations, the representative contributes 2,000 nodes. If a
 paths.
 
 Shared tables retain representatives across batches. The last one holds
-positions with three plies left. Sharing at two plies would cost more in table
-lookups than bulk counting saves. From depth 10 a second table, from depth
+positions with three plies left. At two plies a table for the whole level would
+cost more than bulk counting saves, but [small batches](#merging-queued-moves) can
+merge. From depth 10 a second table, from depth
 11 a third and from depth 12 a fourth merge the levels above, so repeated positions are not expanded
 again in every batch. One kernel expands parents and inserts the children
 without storing boards in between. Chunks of parents shrink as a table fills
@@ -143,18 +144,35 @@ and are searched again. The split instead follows the side that is not moving.
 A quiet move leaves its pieces alone, so all quiet predecessors of a position
 agree on them.
 
-- The last level takes its parents in groups that share the waiting side's
-  pawns and then all its pieces. Equal children arrive close together, and one
-  sweep is enough. Only captures and group boundaries let duplicates through.
-- Levels above sweep their parents once per partition, up to 64. The partition
+- Every level sweeps its parents once per partition, up to 64. The partition
   depends on the pieces of the side that has just moved. That side waits during
-  the next ply, so separate partitions have few children in common.
+  the next ply, so separate partitions have few children in common. A sweep
+  updates a hash of these pieces from each move and makes only the children it
+  keeps.
+- If the parents are only a partition or a device's share themselves, the last
+  level takes them in groups that share the waiting side's pawns and then all its
+  pieces. Equal children arrive close together, and one sweep is enough. Only
+  captures and group boundaries let duplicates through.
 
 The growth of the level above predicts whether a level will overflow. Startpos
-depth 11 finishes 1.05 billion positions at ply eight, of which 0.99 billion
-are distinct. At depth 12, partitions by position hash finished 3.14 billion
+depth 11 finishes 0.99 billion positions at ply eight, all distinct. At depth 12, partitions by position hash finished 3.14 billion
 positions for each filled table at ply eight. Following the waiting side
 finishes 1.14 billion.
+
+### Merging queued moves
+
+Before the last table is counted, its positions are ordered by the pieces of the
+waiting side. Positions that lead to equal children by quiet moves are then
+usually in the same batch of 2^17. While queueing moves, a small table that is
+cleared for every batch merges those that lead to the same board. It stores only
+the queue item and the path count. Boards are compared in full by making the
+other move again. The second kernel looks up the count of each queued move.
+
+Startpos depth 11 queues 11.7 moves for each position with three plies left. Even
+a table for the whole level would leave 9.3. Taking the parents of the last table
+in groups instead of partitions left 19.1, because it scatters the waiting pieces.
+Below a partition or a device's share too few moves can be merged, so all of them
+are queued there.
 
 ### Several GPUs
 
@@ -266,7 +284,23 @@ except where noted. The previous engine is commit `4624cdb`. All totals agree.
 | Kiwipete D8, default | 8.544 s | 1.306 s | 6.5× |
 | Startpos D10, default (previous: one run) | 34.606 s | 1.729 s | 20× |
 | Startpos D11, default (one run) | not measured | 15.8 s | |
-| Startpos D12, default (one run) | not measured | 169.1 s | |
+| Startpos D12, default, not planned (one run) | not measured | 169.1 s | |
+
+These times precede the [merging of queued moves](#merging-queued-moves). It was
+compared with commit `5a26a3a` in alternating runs of one session. The machine ran
+slower than for the table above, so only compare times within this table.
+
+| Search | Before | After | Less time |
+| --- | ---: | ---: | ---: |
+| Startpos D10 (median of three) | 2.21 s | 1.87 s | 15% |
+| Startpos D11 (median of three) | 18.3 s | 14.2 s | 22% |
+| Kiwipete D8 (median of three) | 1.87 s | 1.49 s | 20% |
+| Position 3 D11 (median of three) | 1.06 s | 0.97 s | 9% |
+| Startpos D12, parts 5 to 8 of the plan (one run) | 29.3 s | 24.0 s | 18% |
+
+Startpos D8 and D9, Kiwipete D7 and Position 3 D10 did not change beyond noise. The
+whole of startpos D12, now planned by default, took 153.6 s in one run. It was not
+timed before the change in the same session.
 
 Uncached startpos D9 now runs at 1,799 GN/s. The externally reported
 841 GN/s is a comparison target. Its timing boundaries have not been

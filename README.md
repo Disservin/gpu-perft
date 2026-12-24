@@ -23,8 +23,8 @@ TT includes repeated positions that were searched only once.
 | Startpos | 8 | 84,998,978,956 | 0.200 s | 426 bnps | 0.214 s | 397 bnps | 1.1× |
 | Startpos | 9 | 2,439,530,234,167 | 0.326 s | 7.49 tnps | 1.36 s | 1.79 tnps | 4.2× |
 | Startpos | 10 | 69,352,859,712,417 | 1.74 s | 39.9 tnps | 35.0 s | 1.98 tnps | 20× |
-| Startpos | 11 | 2,097,651,003,696,806 | 15.8 s | 133 tnps | – | – | – |
-| Startpos | 12 | 62,854,969,236,701,747 | 169 s | 372 tnps | – | – | – |
+| Startpos | 11 | 2,097,651,003,696,806 | 14.2 s | 148 tnps | – | – | – |
+| Startpos | 12 | 62,854,969,236,701,747 | 154 s | 409 tnps | – | – | – |
 | Startpos | 13 | 1,981,066,775,000,396,239 | 25 min | 1335 tnps | – | – | – |
 | Kiwipete | 7 | 374,190,009,323 | 0.216 s | 1.73 tnps | 0.307 s | 1.22 tnps | 1.4× |
 | Kiwipete | 8 | 15,493,944,087,984 | 1.25 s | 12.4 tnps | – | – | – |
@@ -32,9 +32,11 @@ TT includes repeated positions that were searched only once.
 | Position 3 | 11 | 14,621,463,323,674 | 0.605 s | 24.2 tnps | 26.6 s | 550 bnps | 44× |
 
 A dash means not measured. Startpos 9 and 10, Position 3 depth 10 and Kiwipete
-depth 7 without TT are medians of three runs. The others are single runs. The
-numbers were collected during development, so not all come from the same
-commit. About 0.15 s of every search is CUDA starting up, which dominates the
+depth 7 without TT are medians of three runs, as is startpos 11. The others are
+single runs. The numbers were collected during development, so not all come from
+the same commit. Only startpos 11 and 12 include the merging of queued moves, and
+they were measured while the machine ran slower than for the other rows. See the
+[comparison](docs/architecture.md#performance-baseline) of both versions. About 0.15 s of every search is CUDA starting up, which dominates the
 short ones.
 
 - Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`
@@ -49,11 +51,12 @@ so above 1× gpu-perft is faster.
 | 8 | 0.200 s | 0.023 s | 0.12× | 0.214 s | 0.101 s | 0.47× |
 | 9 | 0.326 s | 0.302 s | 0.93× | 1.36 s | 2.70 s | 2.0× |
 | 10 | 1.74 s | 3.89 s | 2.2× | 35.0 s | 93.6 s | 2.7× |
-| 11 | 15.8 s | 57.9 s | 3.7× | – | – | – |
+| 11 | 14.2 s | 57.9 s | 4.1× | – | – | – |
 
 The perft_gpu_2026 times are the ones it prints, from a release build of commit
 `cb18c41` on a machine with 20 GB of memory available to WSL. They are medians of
-three runs, except for single runs at depth 11 and at depth 10 without TT. With TT
+three runs, except for single runs at depth 11 and at depth 10 without TT. Our
+depth 11 time is a median of three. With TT
 it used `-ld 8`, as in its own RTX 4090 results. The two programs time different
 things. Our times include about 0.15 s of CUDA startup, while perft_gpu_2026 leaves
 out its startup and table allocation. It also searches all lower depths first and
@@ -151,7 +154,7 @@ they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 a
 20,283 at depth 15, mostly of a few seconds each. Depth 15 should take roughly 40
 hours on an RTX 4090. This is extrapolated from a few parts, and neither depth 14
 nor 15 has been run completely. Searches without a checkpoint are planned from
-depth 13, or from depth 8 with `--plan`.
+depth 12 as well, or from depth 8 with `--plan`.
 
 `--checkpoint-parts <n>` divides by position hash into n parts instead, which
 repeats much more in deep searches. It also continues files of depth 12 and up

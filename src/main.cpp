@@ -39,7 +39,7 @@ Options:
   --checkpoint-parts <n>     Divide by hash into n parts instead of planning
   --part-range <a>-<b>       Search only these parts, to share the work
   --import <file>            Add the parts of another checkpoint, repeatable
-  --plan                     Divide shallower searches like depth 13 and up
+  --plan                     Divide shallower searches like depth 12 and up
   --progress                 Print speed, parts and time left every 5 s
   --timing                   Print the traversal time
   --help                     Print this text

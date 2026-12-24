@@ -72,14 +72,14 @@ size_t free_memory() {
   return available;
 }
 
-// Threads per block on the current device, in whole warps. Larger blocks pay off
-// from Hopper on, where three of them fit into the shared memory of an SM.
+// Threads per block on the current device, in whole warps. Larger blocks pay
+// off from Hopper on, where three of them fit into the shared memory of an SM.
 int block_size(int requested) {
   if (requested == 0) {
     int device, major;
     check_cuda(cudaGetDevice(&device), "query device");
-    check_cuda(cudaDeviceGetAttribute(
-                   &major, cudaDevAttrComputeCapabilityMajor, device),
+    check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                      device),
                "query device architecture");
     requested = major >= 9 ? 256 : 128;
   }
@@ -174,7 +174,7 @@ bool wants_plan(int depth, const GpuConfig &config, bool split) {
   if (!queue || !wants_tables(depth, config, split, queue) || depth < 8 ||
       config.checkpoint_parts > 0)
     return false;
-  return config.plan || depth >= (config.checkpoint.empty() ? 13 : 12);
+  return config.plan || depth >= 12;
 }
 
 // The part of a search done by one worker. All workers repeat the first plies,
@@ -221,6 +221,9 @@ struct SharedTable {
   // Parents expanded since the last reset, scaled by the partition kept.
   double parents = 0;
   bool started = false;
+  // Whether each fill holds only a part of the level, chosen by the side that
+  // has just moved.
+  bool partitioned = false;
   // Positions per parent when the table was last emptied.
   double growth = 0;
   // For --timing
@@ -278,7 +281,8 @@ struct SharedTable {
   }
 
   // Bytes per position including its slots.
-  static constexpr size_t entry_bytes = sizeof(CompactPosition) + 2 * sizeof(Total);
+  static constexpr size_t entry_bytes =
+      sizeof(CompactPosition) + 2 * sizeof(Total);
 
   // Uses given memory instead of allocating any.
   void place(char *memory, size_t bytes, unsigned batch) {
@@ -324,7 +328,9 @@ struct Workspace {
   PositionBuffer scratch;
   PositionBuffer unpacked; // one batch from a shared table
   Buffer<Total> table;
-  Buffer<unsigned> order;
+  Buffer<unsigned> order; // of the positions in the last table
+  Buffer<unsigned> parent_order;
+  Buffer<Total> move_table;
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
@@ -350,8 +356,7 @@ struct Workspace {
             const Share &share, bool planned = false)
       : split(split), packed(config.packed), fast_count(config.fast_count),
         cache(config.cache && !split && depth >= 3), share(share),
-        planned(planned),
-        threads(block_size(config.threads_per_block)),
+        planned(planned), threads(block_size(config.threads_per_block)),
         totals(2 * (split ? boards : 1)) {
     const std::lock_guard lock(allocating);
     clear(totals.data, totals.size, "clear totals");
@@ -382,8 +387,12 @@ struct Workspace {
       scratch.allocate(capacity);
       table.allocate(2ull * capacity);
     }
-    if (planned || wants_tables(depth, config, split, queue))
-      unpacked.allocate(QueuedMove::max_parents);
+    if (planned || wants_tables(depth, config, split, queue)) {
+      unpacked.allocate(MoveTable::max_parents);
+      if (queue)
+        move_table.allocate(size_t(MoveTable::max_parents) *
+                            MoveTable::slots_per_parent);
+    }
     if (planned)
       reserve_tables(depth);
     else if (wants_tables(depth, config, split, queue))
@@ -398,6 +407,7 @@ struct Workspace {
       shared.forget();
       shared.searched = 0;
       shared.fills = 0;
+      shared.partitioned = false;
     }
   }
 
@@ -455,8 +465,9 @@ struct Workspace {
     levels = std::clamp(depth - 8, 2, kMaxTables);
     // Leave memory for other applications. Windows swaps when it runs out.
     const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
-    // The order of parents takes one more word for each.
-    order.allocate(bytes / 2 / SharedTable::entry_bytes);
+    // Ordering the last table takes one more word for each position. It never
+    // gets more than this share of the arena, see overlap_tables().
+    order.allocate(size_t(0.65 * bytes) / SharedTable::entry_bytes);
     arena.allocate(bytes - order.size * sizeof(unsigned));
     overlap_tables(true);
   }
@@ -685,17 +696,30 @@ private:
 
   // Counts three plies through the move queue, which fits every legal child
   // even at maximum fanout. The default stream orders the producer and consumer
-  // without a host read.
-  void count_queued(Positions input, unsigned n) {
+  // without a host read. Up to MoveTable::max_parents parents can merge equal
+  // children, which pays off if they are ordered by group.
+  void count_queued(Positions input, unsigned n, bool merge = false) {
     const auto finish_queue =
         ws.cache ? finish_moves<true> : finish_moves<false>;
     for (unsigned start = 0; start < n; start += QueuedMove::max_parents) {
       const unsigned parents = std::min(QueuedMove::max_parents, n - start);
       set_plies_left(3);
       clear(ws.size, 1, "clear move count");
-      expand<<<blocks_for(parents, ws.threads), ws.threads,
-               ws.threads * MoveWindow::bytes_per_thread>>>(
-          input + start, parents, ws.moves.data, parents * kMaxMoves, ws.size);
+      MoveTable merged;
+      if (merge) {
+        const unsigned slots =
+            std::bit_ceil(parents * MoveTable::slots_per_parent);
+        clear(ws.move_table.data, slots, "clear move table");
+        merged = {ws.move_table.data, slots - 1};
+        expand_distinct<<<blocks_for(parents, ws.threads), ws.threads,
+                          ws.threads * MoveWindow::bytes_per_thread>>>(
+            input + start, parents, ws.moves.data, parents * kMaxMoves, ws.size,
+            merged);
+      } else
+        expand<<<blocks_for(parents, ws.threads), ws.threads,
+                 ws.threads * MoveWindow::bytes_per_thread>>>(
+            input + start, parents, ws.moves.data, parents * kMaxMoves,
+            ws.size);
       check_launch("queue moves");
       // Estimate 32 children per parent only for scheduling. The grid
       // stride loop consumes the exact length written by expand.
@@ -703,7 +727,8 @@ private:
           std::min(8192u, blocks_for(parents * 32, ws.threads));
       finish_queue<<<workers, ws.threads,
                      ws.threads * WarpQueue::bytes_per_thread()>>>(
-          input + start, ws.moves.data, ws.size, ws.totals.data, ws.overflow);
+          input + start, ws.moves.data, ws.size, ws.totals.data, ws.overflow,
+          merged);
       check_launch("count queued moves");
       poll_progress();
     }
@@ -742,24 +767,38 @@ private:
       return;
     }
     // The last level is counted.
-    const unsigned batch = QueuedMove::max_parents;
+    const unsigned batch = MoveTable::max_parents;
+    const SharedTable *above = table_at(depth + 1);
+    // Partitions of the level above leave few equal moves to merge.
+    const bool merge = ws.queue && !(above && above->partitioned);
+    const unsigned *order = nullptr;
+    if (merge && shared.count > batch &&
+        sort_positions(input, shared.count, ws.order))
+      order = ws.order.data;
     for (unsigned start = 0; start < shared.count; start += batch) {
       const unsigned n = std::min(batch, shared.count - start);
       const Positions unpacked = ws.unpacked.view();
-      unpack_positions<<<blocks_for(n), kSimpleBlock>>>(input + start, n,
+      unpack_positions<<<blocks_for(n), kSimpleBlock>>>(input, order, start, n,
                                                         unpacked);
       check_launch("unpack positions");
       if (ws.queue)
-        count_queued(unpacked, n);
+        count_queued(unpacked, n, merge);
       else
         count_leaves(unpacked, n, 2);
     }
   }
 
-  // Lists the parents group by group.
-  template <class Input> void sort_parents(Input input, unsigned n) {
-    if (ws.order.size < n)
-      ws.order.allocate(n);
+  // Lists positions group by group. Returns false if there is no memory for it,
+  // which only makes the search slower.
+  template <class Input>
+  bool sort_positions(Input input, unsigned n, Buffer<unsigned> &order) {
+    if (order.size < n) {
+      const std::lock_guard lock(allocating);
+      order.release();
+      if (n * sizeof(unsigned) > free_memory() / 2)
+        return false;
+      order.allocate(n);
+    }
     Buffer<unsigned> groups(kGroups);
     std::vector<unsigned> first(kGroups);
     clear(groups.data, kGroups, "clear groups");
@@ -769,15 +808,17 @@ private:
     std::exclusive_scan(first.begin(), first.end(), first.begin(), 0u);
     upload(groups.data, first.data(), kGroups, "write group offsets");
     order_groups<<<blocks_for(n), kSimpleBlock>>>(input, n, groups.data,
-                                                  ws.order.data);
-    check_launch("order parents");
+                                                  order.data);
+    check_launch("order positions");
+    return true;
   }
 
   // Expands parents into the shared table and drains it whenever it is full.
-  // `kept` is the fraction of children in the wanted range.
+  // `kept` is the fraction of children in both ranges.
   template <class Input>
   void insert_children(Input input, const unsigned *order, unsigned n,
-                       int depth, const HashRange &wanted, double kept) {
+                       int depth, const HashRange &wanted,
+                       const HashRange &sweep, double kept) {
     SharedTable &shared = *table_at(depth);
     for (unsigned done = 0; done < n;) {
       set_plies_left(depth);
@@ -797,7 +838,7 @@ private:
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
           input, order, done, chunk, shared.dense.data, shared.slots.data,
-          unsigned(shared.slots.size), shared.used.data, wanted,
+          unsigned(shared.slots.size), shared.used.data, wanted, sweep,
           ws.filter(depth - 1));
       check_launch("collect shared positions");
       shared.count = read(shared.used.data, "read shared position count");
@@ -824,7 +865,7 @@ private:
     const double expected = shared.growth * n;
     if ((ws.overlapping && !may_overflow(depth)) ||
         shared.count + expected < 0.8 * shared.limit) {
-      insert_children(input, nullptr, n, depth, {}, 1);
+      insert_children(input, nullptr, n, depth, {}, {}, 1);
       return;
     }
     // Positions per unit of the hash
@@ -841,7 +882,7 @@ private:
       range.first = first;
       range.last = first + size;
       const double before = shared.searched;
-      insert_children(input, nullptr, n, depth, range, range.fraction());
+      insert_children(input, nullptr, n, depth, {}, range, range.fraction());
       density = (shared.searched - before + shared.count) / size;
       density = std::max(density, 1e-3);
       first += size;
@@ -849,9 +890,13 @@ private:
   }
 
   // Expands parents into the shared table of this level. If their children are
-  // likely to overflow it, the last level takes the parents in groups with few
-  // common children. Levels above sweep the parents once per partition, chosen
-  // so that the level below can group them in turn.
+  // likely to overflow it, sweep the parents once per partition. Partitions
+  // follow the side that has just moved. Equal children share a partition, and
+  // so do most positions that lead to equal children one ply later.
+  //
+  // If the parents are such a partition themselves, their children have little
+  // to merge one ply later. One sweep in groups with few common children is
+  // faster then.
   template <class Input>
   void collect_children(Input input, unsigned n, int depth) {
     constexpr double max_partitions = 64;
@@ -877,12 +922,15 @@ private:
     if (growth > 0) {
       const double expected = 1.2 * growth * n * kept;
       const unsigned limit = shared.limit ? shared.limit : shared.maximum;
-      if (expected > limit && depth == collect_depth()) {
-        sort_parents(input, n);
-        order = ws.order.data;
-      } else if (expected > limit)
+      if (expected > limit && depth == collect_depth() && above &&
+          above->partitioned && sort_positions(input, n, ws.parent_order))
+        order = ws.parent_order.data;
+      else if (expected > limit)
         parts = unsigned(std::min(max_partitions, expected / limit + 1));
     }
+
+    if (parts > 1 || !range.everything())
+      shared.partitioned = true;
 
     if (!shared.started)
       start_table(depth, n, complete);
@@ -891,10 +939,10 @@ private:
       start_table(depth, n, false);
     };
     for (unsigned part = 0; part < parts; ++part) {
-      const HashRange wanted = range.part(part, parts);
+      const HashRange sweep = HashRange{}.part(part, parts);
       if (parts > 1 && shared.count)
         flush();
-      insert_children(input, order, n, depth, wanted, kept / parts);
+      insert_children(input, order, n, depth, range, sweep, kept / parts);
     }
   }
 };

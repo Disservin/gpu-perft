@@ -3,7 +3,7 @@
 // Kernels that count the last one or two plies.
 
 #include "chess_bulk.hpp"
-#include "gpu_expand.hpp"
+#include "gpu_merge.hpp"
 
 namespace gpu_perft {
 
@@ -110,11 +110,13 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
 }
 
 // Counts two plies below each move in a queue filled by expand(). Weighted
-// batches multiply each count by the paths reaching its parent.
+// batches multiply each count by the paths reaching its parent, or by those in
+// `merged` if equal children were merged.
 template <bool Weighted>
 __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
     finish_moves(Positions parents, const unsigned *moves,
-                 const unsigned *length, Total *totals, unsigned *overflow) {
+                 const unsigned *length, Total *totals, unsigned *overflow,
+                 MoveTable merged) {
   const unsigned n = *length, lane = lane_index();
   Total value = 0;
   // Whole warps advance together since their lanes share a queue.
@@ -122,7 +124,10 @@ __global__ void __launch_bounds__(256, GPU_PERFT_COUNT_MIN_BLOCKS)
     Position p{};
     if (i < n) {
       const QueuedMove queued{moves[i]};
-      p = parents.get(queued.parent()).child(queued.move());
+      p = parents.get(queued.parent()).advance(queued.move());
+      if (Weighted && merged.slots)
+        p.root = merged.paths(p, queued.item);
+      p = p.reverse();
     }
     value += count_two_plies_bulk<Weighted, true>(p, i < n);
     // One round adds less than 2^53 per lane. Leave room to sum the warp.

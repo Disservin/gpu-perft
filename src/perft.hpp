@@ -28,7 +28,7 @@ struct GpuConfig {
   unsigned first_part = 0, last_part = ~0u;
   // Checkpoints of the same search made elsewhere.
   std::vector<std::string> imports;
-  bool plan = false;    // plan parts from depth 8 instead of 13
+  bool plan = false;    // plan parts from depth 8 instead of 12
   std::string position; // written to the checkpoint to recognize the search
   // Print the running count to stderr every few seconds.
   bool progress = false;

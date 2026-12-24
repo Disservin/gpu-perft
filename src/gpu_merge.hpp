@@ -168,10 +168,11 @@ __global__ void select_positions(Positions input, unsigned n, Positions output,
     output.set(atomicAdd(size, 1u), p);
 }
 
-// Ordering parents by group
+// Ordering positions by group
 
-// Captures do change the waiting side. Few of them take pawns, so parents are
-// ordered by the waiting pawns first and by all waiting pieces second.
+// Positions with the same waiting pieces have many children in common. Captures
+// do change the waiting side. Few of them take pawns, so the waiting pawns come
+// first and all waiting pieces second.
 constexpr unsigned kGroups = 1u << 12;
 __device__ __forceinline__ unsigned waiting_group(const Position &p) {
   const Bitboard pawns = p.a & ~(p.b | p.c | p.white);
@@ -239,33 +240,170 @@ __device__ __forceinline__ void insert_shared(const Position &p,
   }
 }
 
+// Hashes the pieces of the mover as they stand after a move, without making it.
+// The sum changes only by the squares of the move. Like waiting_hash() of the
+// child, it is the same for all parents that lead to equal children.
+class MoverHash {
+  Total sum;
+
+  __device__ __forceinline__ static Total factor(unsigned code) {
+    return ((code & 1) ? kMix1 : 0) + ((code & 2) ? kMix2 : 0) +
+           ((code & 4) ? kMix3 : 0);
+  }
+
+public:
+  __device__ __forceinline__ explicit MoverHash(const Position &p)
+      : sum((p.a & p.white) * kMix1 + (p.b & p.white) * kMix2 +
+            (p.c & p.white) * kMix3) {}
+
+  __device__ __forceinline__ Total after(const Position &p, Move m) const {
+    const unsigned from = m.from(), to = m.to();
+    const unsigned code = unsigned(p.a >> from & 1) |
+                          unsigned(p.b >> from & 1) << 1 |
+                          unsigned(p.c >> from & 1) << 2;
+    const Total removed = factor(code);
+    const Total added =
+        m.is_promotion() ? factor(unsigned(m.promotion_piece()) + 1) : removed;
+    Total h = sum + (added << to) - (removed << from);
+    if (m.kind() == MoveKingCastle)
+      h += (kMix3 << SQ_F1) - (kMix3 << SQ_H1);
+    else if (m.kind() == MoveQueenCastle)
+      h += (kMix3 << SQ_D1) - (kMix3 << SQ_A1);
+    return (h ^ (h >> 32)) * kMix2;
+  }
+};
+
 // Expands parents straight into a shared table, keeping children in a range.
-// `order` may be null.
+// Of these, one sweep keeps those whose MoverHash is in another range. `order`
+// may be null.
 template <class Input>
 __global__ void __launch_bounds__(256, 2)
     expand_into(Input input, const unsigned *order, unsigned first, unsigned n,
                 CompactPosition *dense, Total *slots, unsigned size,
-                unsigned *used, HashRange range, KeyFilter filter) {
+                unsigned *used, HashRange range, HashRange sweep,
+                KeyFilter filter) {
   const unsigned i = global_index();
   if (i >= n)
     return;
   extern __shared__ unsigned pool[];
   const Position p = input.get(order ? order[first + i] : first + i);
   const bool everything = range.everything();
-  for_each_child(p, pool, [&](const Position &child) {
-    if ((everything || range.contains(child)) && filter.contains(child))
-      insert_shared(child, dense, slots, size, used);
-  });
+  const bool single = sweep.everything();
+  const MoverHash hash(p);
+  MoveWindow moves(pool);
+  unsigned count;
+  do {
+    count = moves.fill(p);
+    const unsigned end = min(count, moves.first + MoveWindow::size);
+    // Collect the wanted moves first, so that lanes insert together.
+    unsigned kept = moves.first;
+    if (single)
+      kept = end;
+    else
+      for (unsigned j = moves.first; j < end; ++j) {
+        const Move m = moves.get(j);
+        const unsigned key = unsigned(hash.after(p, m) >> 48);
+        if (key >= sweep.first && key < sweep.last)
+          moves.set(kept++, m);
+      }
+    for (unsigned j = moves.first; j < kept; ++j) {
+      const Position child = p.child(moves.get(j));
+      if ((everything || range.contains(child)) && filter.contains(child))
+        insert_shared(child, dense, slots, size, used);
+    }
+    moves.first += MoveWindow::size;
+  } while (moves.first < count);
+}
+
+// Merging queued moves
+
+// Finds moves of one batch that lead to the same position. Slots hold a queue
+// item in the low word and the number of paths in the high word. Boards are not
+// stored but made again from the item to compare them.
+//
+// A move that finds no slot nearby stays in the queue with the paths of its
+// parent. Its slots never change their items, so the reader misses it as well.
+struct MoveTable {
+  static constexpr unsigned max_probes = 16;
+  // Small batches keep the table and their boards in the L2 cache.
+  static constexpr unsigned max_parents = 1u << 17;
+  static constexpr unsigned slots_per_parent = 32;
+
+  Total *slots = nullptr;
+  unsigned mask = 0;
+
+  // `p` is the position after the move, before it is mirrored. Returns whether
+  // the item represents its position and has to be counted.
+  __device__ __forceinline__ bool insert(Positions parents, const Position &p,
+                                         unsigned item) const {
+    const Total weight = Total(p.root) << 32;
+    unsigned slot = table_slot(position_hash(p), mask);
+    for (unsigned i = 0; i < max_probes; ++i, slot = (slot + 1) & mask) {
+      Total old = atomicCAS(slots + slot, 0ULL, weight | item);
+      if (!old)
+        return true;
+      const QueuedMove other{unsigned(old)};
+      if (!p.same_board(parents.get(other.parent()).advance(other.move())))
+        continue;
+      // If the count would overflow, another slot takes over.
+      while (old <= ~Total(0) - weight) {
+        const Total seen = atomicCAS(slots + slot, old, old + weight);
+        if (seen == old)
+          return false;
+        old = seen;
+      }
+    }
+    return true;
+  }
+
+  // The number of paths to the position of a queued item.
+  __device__ __forceinline__ unsigned paths(const Position &p,
+                                            unsigned item) const {
+    unsigned slot = table_slot(position_hash(p), mask);
+    for (unsigned i = 0; i < max_probes; ++i, slot = (slot + 1) & mask) {
+      const Total entry = slots[slot];
+      if (entry && unsigned(entry) == item)
+        return unsigned(entry >> 32);
+    }
+    return p.root;
+  }
+};
+
+// Queues one move for each distinct child. Every lane takes part.
+__global__ void __launch_bounds__(256, 2)
+    expand_distinct(Positions input, unsigned n, unsigned *output,
+                    unsigned capacity, unsigned *size, MoveTable table) {
+  const unsigned i = global_index();
+  extern __shared__ unsigned pool[];
+  MoveWindow moves(pool);
+  Position p{};
+  if (i < n)
+    p = input.get(i);
+  for (bool more = true; more; moves.first += MoveWindow::size) {
+    const unsigned count = i < n ? moves.fill(p) : 0;
+    const unsigned end = min(count, moves.first + MoveWindow::size);
+    unsigned kept = 0;
+    for (unsigned j = moves.first; j < end; ++j) {
+      const Move m = moves.get(j);
+      if (table.insert(input, p.advance(m), QueuedMove::pack(i, m)))
+        moves.set(moves.first + kept++, m);
+    }
+    const auto [first, fits] = reserve(kept, capacity, size);
+    if (fits)
+      for (unsigned j = 0; j < kept; ++j)
+        output[first + j] = QueuedMove::pack(i, moves.get(moves.first + j));
+    more = __any_sync(kFullWarp, count > moves.first + MoveWindow::size);
+  }
 }
 
 // Prepares a batch from a shared table for counting, which reads every parent
-// many times.
-__global__ void unpack_positions(CompactPositions input, unsigned n,
-                                 Positions output) {
+// many times. `order` may be null.
+__global__ void unpack_positions(CompactPositions input, const unsigned *order,
+                                 unsigned first, unsigned n, Positions output) {
   const unsigned i = global_index();
   if (i >= n)
     return;
-  const CompactPosition p = input.data[i];
+  const CompactPosition p = input.data[order ? order[first + i] : first + i];
   output.boards[i] = p.board();
   output.roots[i] = p.root;
 }
