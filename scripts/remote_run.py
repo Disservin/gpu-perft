@@ -31,13 +31,16 @@ ROOT = Path(__file__).resolve().parent.parent
 SETUP = """
 set -e
 export PATH=/usr/local/cuda/bin:$PATH
-cd ~/{dir}
-[ -x build/gpu-perft ] && exit 0
-if ! command -v cmake >/dev/null || ! command -v g++ >/dev/null ||
-   ! command -v make >/dev/null; then
+cat > ~/{dir}.bundle
+[ -x ~/{dir}/build/gpu-perft ] && exit 0
+if ! command -v git >/dev/null || ! command -v cmake >/dev/null ||
+   ! command -v g++ >/dev/null || ! command -v make >/dev/null; then
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake g++ make >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git cmake g++ make >/dev/null
 fi
+[ -d ~/{dir}/.git ] || git clone -q -b {branch} ~/{dir}.bundle ~/{dir}
+cd ~/{dir}
+git checkout -q -B {branch} {commit}
 command -v nvcc >/dev/null || {{ echo "no nvcc, use an nvidia/cuda devel image"; exit 1; }}
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF >/dev/null
 cmake --build build -j
@@ -157,12 +160,13 @@ class Job:
             sys.exit("a new job needs --depth and --parts")
         else:
             saved = given
-            commit = git("rev-parse", "HEAD").decode().strip()
-            saved["commit"] = commit
+            saved["branch"] = args.branch
+            ref = f"refs/heads/{args.branch}"
+            saved["commit"] = git("rev-parse", "--verify", ref).decode().strip()
             write_durably(settings, json.dumps(saved).encode() + b"\n")
         self.depth, self.parts = saved["depth"], saved["parts"]
         # Every machine runs the version that the job started with.
-        self.commit = saved["commit"]
+        self.branch, self.commit = saved["branch"], saved["commit"]
         self.directory = f"gpu-perft-{self.commit[:12]}"
         first, _, last = self.parts.partition("-")
         self.range = range(int(first), int(last or first) + 1)
@@ -200,16 +204,18 @@ class Job:
 
 
 def git(*args: str) -> bytes:
-    return subprocess.run(
-        ["git", "-C", str(ROOT), *args], check=True, capture_output=True
-    ).stdout
+    result = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True)
+    if result.returncode:
+        sys.exit(f"git {args[0]} failed: {result.stderr.decode().strip()}")
+    return result.stdout
 
 
 def start(job: Job, machine: Machine) -> None:
-    print("copying the source and building, this takes a few minutes")
-    source = git("archive", "--format=tar.gz", job.commit)
-    machine.run(job.fill("mkdir -p ~/{dir} && tar xzf - -C ~/{dir}"), source)
-    machine.run(job.fill(SETUP), timeout=1800)
+    print(f"checking out {job.branch} at {job.commit[:12]} and building")
+    # A bundle needs no access to GitHub from the machine.
+    source = git("bundle", "create", "-", f"refs/heads/{job.branch}")
+    setup = job.fill(SETUP, branch=job.branch, commit=job.commit)
+    machine.run(setup, source, timeout=1800)
     if not job.pull(machine):
         print(f"sending the local checkpoint, {job.finished()} parts finished")
         machine.run(
@@ -278,6 +284,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("ssh", help="the quoted ssh command of the machine")
     parser.add_argument("--depth", type=int)
     parser.add_argument("--parts", help="first and last part, such as 0-7438")
+    parser.add_argument("--branch", default="m", help="for new jobs, m by default")
     parser.add_argument("--dir", type=Path, default=ROOT / "runs")
     parser.add_argument(
         "--interval", type=int, default=30, help="seconds between copies"
