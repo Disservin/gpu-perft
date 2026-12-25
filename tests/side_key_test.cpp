@@ -58,6 +58,7 @@ int main(int argc, char **argv) {
     if (!parse_fen(fens[game % 4], board, error))
       return 2;
     std::vector<Position> line;
+    std::vector<Move> played;
     for (int ply = 0; ply < 60; ++ply) {
       Position p = Position::pack(board, 0);
       if (board.side_to_move == Black)
@@ -67,7 +68,8 @@ int main(int argc, char **argv) {
       const int n = generate_legal_moves(p.unpack(), moves);
       if (!n)
         break;
-      board = p.child(moves[random() % n]).unpack();
+      played.push_back(moves[random() % n]);
+      board = p.child(played.back()).unpack();
     }
     const int last = int(random() % line.size());
     // Up to 2^12 sets of pawns keep this fast.
@@ -94,6 +96,16 @@ int main(int argc, char **argv) {
         ++pairs;
         if (!target.useful(line[last - plies], plies)) {
           std::cerr << "lost a position " << plies << " plies earlier in game "
+                    << game << "\n";
+          return 1;
+        }
+      }
+      // Moves of the key's side are also checked before they are made.
+      if (plies % 2 == 0 && plies < last) {
+        const Position &parent = line[last - plies - 1];
+        if (!target.may_be_useful(parent, side_key(parent, false),
+                                  played[last - plies - 1], plies)) {
+          std::cerr << "lost a move " << plies + 1 << " plies earlier in game "
                     << game << "\n";
           return 1;
         }

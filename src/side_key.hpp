@@ -75,6 +75,18 @@ GPU_PERFT_HD_INLINE bool any_key_after_pawn(SideKey key, SideKey mask,
   return false;
 }
 
+// The key of the mover after a move, without making it.
+GPU_PERFT_HD_INLINE SideKey after_move(const Position &p, SideKey key, Move m) {
+  if (m.kind() == MoveKingCastle)
+    return key ^ 0xf0;
+  if (m.kind() == MoveQueenCastle)
+    return key ^ 0x1d;
+  const Bitboard from = bit(m.from()), to = bit(m.to());
+  if (p.a & ~(p.b | p.c) & from) // promotions leave the known ranks
+    return key ^ pawn_key(from) ^ pawn_key(to);
+  return key ^ ((from | to) & kKeyPieces);
+}
+
 // The part of the waiting side's key that belongs to attacked pieces.
 GPU_PERFT_HD_INLINE SideKey attacked_key(const Position &p) {
   const PieceSets sets(p);
@@ -194,6 +206,18 @@ struct KeyTarget {
     // The next ply has to bring the key closer.
     return waiting ? capture_helps(p, key, now, rest)
                    : move_helps(p, key, now, rest);
+  }
+
+  // Whether a move may lead to a useful position, which has `plies` plies left
+  // until the division. Only for moves of the key's side. `key` is the one
+  // before the move. Cheaper than making the move, but accepts more.
+  GPU_PERFT_HD_INLINE bool may_be_useful(const Position &p, SideKey key, Move m,
+                                         int plies) const {
+    key = after_move(p, key, m) & mask;
+    const State now(*this, key);
+    const Budget all{plies / 2, plies / 2};
+    return all.fits(now.enter, now.leave, now.costs) ||
+           may_castle(key, now.costs, p.rights(), all);
   }
 
 private:

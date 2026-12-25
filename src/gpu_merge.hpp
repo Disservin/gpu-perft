@@ -264,6 +264,10 @@ __global__ void __launch_bounds__(256, 2)
   const bool everything = range.everything();
   const bool single = sweep.everything();
   const MoverHash hash(p);
+  // Drop most useless moves of the key's side before making them. Moves of the
+  // other side rarely change the key, so checking them early gains nothing.
+  const bool all = filter.plies < 0 || filter.plies % 2;
+  const SideKey key = all ? 0 : side_key(p, false);
   MoveWindow moves(pool);
   unsigned count;
   do {
@@ -271,13 +275,17 @@ __global__ void __launch_bounds__(256, 2)
     const unsigned end = min(count, moves.first + MoveWindow::size);
     // Collect the wanted moves first, so that lanes insert together.
     unsigned kept = moves.first;
-    if (single)
+    if (single && all)
       kept = end;
     else
       for (unsigned j = moves.first; j < end; ++j) {
         const Move m = moves.get(j);
-        const unsigned key = unsigned(hash.after(p, m) >> 48);
-        if (key >= sweep.first && key < sweep.last)
+        if (!single) {
+          const unsigned group = unsigned(hash.after(p, m) >> 48);
+          if (group < sweep.first || group >= sweep.last)
+            continue;
+        }
+        if (all || filter.target.may_be_useful(p, key, m, filter.plies))
           moves.set(kept++, m);
       }
     for (unsigned j = moves.first; j < kept; ++j) {

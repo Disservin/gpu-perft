@@ -239,6 +239,8 @@ squares is enough for the pieces. A table of at most 2^24 entries holds the fewe
 moves for the pawns. It is filled in under a millisecond for most parts. Listing all
 keys instead took over a second for parts with 28 bits.
 A position is also dropped if it needs a capture or move that it does not allow.
+Moves of the side that the key describes are compared before they are made, which
+drops most useless children early.
 These tests may keep useless positions but must never drop a useful one, which
 `side_key_test` checks on random games.
 
