@@ -243,7 +243,10 @@ These tests may keep useless positions but must never drop a useful one, which
 The number of positions is close to the product of both, which predicts the size of
 a part. It splits parts until they should fit into 24 GB or have 28 bits. By this
 estimate, parts that stay too large hold 0.7% of the positions at startpos depth 15
-and 23% at depth 16. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.
+and 23% at depth 16. At depth 17 it is 39% in 571,547 parts. One side can reach
+11.4 million boards in seven moves, so the last move is sampled there. The sample
+follows a hash of the child. Sampling parents instead counted many children several
+times, which made the depth 17 estimate 3.5 times too large. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.
 
 Levels finish from the top down, so tables take over the memory of finished ones.
 The tables with four and six plies left must not overflow then. The level with five

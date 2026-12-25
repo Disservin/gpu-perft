@@ -47,7 +47,7 @@ struct SoloMoves {
       count(boards, weight);
       if (made == moves)
         return;
-      advance(boards, weight);
+      advance(boards, weight, made + 1 == moves);
     }
   }
 
@@ -75,20 +75,25 @@ private:
     total.push_back(double(boards.size()) * weight);
   }
 
-  // Replaces the boards by their distinct children, or by a sample of them.
-  void advance(std::vector<Board> &boards, double &weight) {
+  static std::uint64_t hash(const Position &p) {
+    std::uint64_t h = 0;
+    for (const std::uint64_t word : {p.a, p.b, p.c, p.white})
+      h = mix(h ^ word) + 0x9e3779b97f4a7c15ULL;
+    return mix(h ^ p.state);
+  }
+
+  // Replaces the boards by their distinct children, or by a sample of them
+  // after the last move. Children are selected by hash, so that all moves to
+  // the same child agree. A sample of parents would count children with several
+  // parents more than once. That also rules out sampling before another move.
+  // Steps between keys stay complete, since the planner divides badly without.
+  void advance(std::vector<Board> &boards, double &weight, bool last) {
     constexpr std::size_t enough = 250'000;
     const auto order = [](const Position &p) {
       return std::tie(p.a, p.b, p.c, p.white, p.state);
     };
-    if (boards.size() > enough) {
-      const auto step = (boards.size() + enough - 1) / enough;
-      std::size_t kept = 0;
-      for (std::size_t i = 0; i < boards.size(); i += step)
-        boards[kept++] = boards[i];
-      weight *= double(boards.size()) / double(kept);
-      boards.resize(kept);
-    }
+    const std::uint64_t step = last ? (boards.size() + enough - 1) / enough : 1;
+    weight = double(step);
     std::vector<Position> next;
     steps.clear();
     for (const Board &board : boards) {
@@ -98,8 +103,10 @@ private:
         if (board.occupied[Black] & bit(moves[i].to()))
           continue;
         const Board child = prepared(make_move(board, moves[i]));
-        next.push_back(Position::pack(child, 0));
         steps.emplace_back(key_of(board), key_of(child));
+        const Position packed = Position::pack(child, 0);
+        if (step == 1 || hash(packed) % step == 0)
+          next.push_back(packed);
       }
     }
     std::sort(next.begin(), next.end(), [&](const auto &a, const auto &b) {
