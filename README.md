@@ -247,8 +247,7 @@ or belongs to another search is refused.
 
 From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
 they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 and
-20,283 at depth 15, mostly of a few seconds each. Depth 15 should take roughly 40
-hours on an RTX 4090. This is extrapolated from a few parts. It took 61 hours on
+20,283 at depth 15, mostly of a few seconds each. Depth 15 took 61 hours on
 [two A100s](#depth-15). Searches without a checkpoint are planned from depth 12 as
 well, or from depth 8 with `--plan`.
 
@@ -269,7 +268,7 @@ The last command also searches any parts that are still missing. Files made with
 different plan are refused.
 
 [remote_run.py](scripts/remote_run.py) runs such a range on a rented machine over
-ssh. It checks out branch `m` there, builds it and copies the checkpoint to `runs/`
+ssh. It checks out branch `main` there, builds it and copies the checkpoint to `runs/`
 every 30 seconds. If the machine is lost, the same job continues on the next one:
 
 ```bash

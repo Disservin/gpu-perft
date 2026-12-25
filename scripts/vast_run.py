@@ -37,7 +37,7 @@ from remote_run import ROOT, ConnectionLost, Job, Machine, finished_parts, git
 DEPTH = 16
 PARTS = 119019
 SLICES = "abcdefghijklmnop"
-BRANCH = "m"
+BRANCH = "main"
 
 GPU = "RTX_5090"
 # Many hosts have it cached. It includes nvcc, cmake and the other build tools.

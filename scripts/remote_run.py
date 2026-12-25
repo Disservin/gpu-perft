@@ -325,7 +325,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("ssh", help="the quoted ssh command of the machine")
     parser.add_argument("--depth", type=int)
     parser.add_argument("--parts", help="first and last part, such as 0-7438")
-    parser.add_argument("--branch", default="m", help="for new jobs, m by default")
+    parser.add_argument("--branch", default="main", help="for new jobs, main by default")
     parser.add_argument(
         "--update",
         action="store_true",

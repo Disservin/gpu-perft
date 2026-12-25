@@ -201,7 +201,11 @@ above the last one by the side that has just moved, as partitions do. Devices
 then rarely search the same position in the last table. Ranges are proportional
 to cores times clock.
 
-This has not been run on more than one physical GPU. Running each device's
+Searches of depth 12 and up have run on several physical GPUs, see the
+[benchmarks](../README.md#benchmarks). From that depth on, devices take
+[planned parts](#planned-parts) by default instead of hash ranges.
+
+The scaling of the shallower searches below is only estimated. Running each device's
 share alone on an RTX 4090 gives the time that several of them should need. The
 estimate excludes CUDA startup and contention on the host.
 
