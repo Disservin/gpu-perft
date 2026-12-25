@@ -204,10 +204,14 @@ missing part, and the list of GPUs may change between runs. A file that is damag
 or belongs to another search is refused.
 
 From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
-they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 and
-20,283 at depth 15, mostly of a few seconds each. Depth 15 took 61 hours on
+they repeat little work. Startpos has 288 parts at depth 13, 3,962 at depth 14 and
+28,990 at depth 15, mostly of a few seconds each. Depth 15 took 61 hours on
 [two A100s](#depths-14-to-16). Searches without a checkpoint are planned from depth 12 as
 well, or from depth 8 with `--plan`.
+
+Files up to depth 16 from before the plan used the fourth and fifth rank keep their
+older plan, which is recognized from the file or the first `--import`. Part numbers
+differ between the two, so machines that share a search must all use the same one.
 
 `--checkpoint-parts <n>` divides by position hash into n parts instead, which
 repeats much more in deep searches. It also continues files of depth 12 and up
@@ -217,8 +221,8 @@ Several machines can share a search without a connection between them. Give each
 its own parts and file, then combine the files:
 
 ```bash
-./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --part-range 0-10141
-./build/gpu-perft --startpos --depth 15 --checkpoint b.txt --part-range 10142-20282
+./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --part-range 0-14494
+./build/gpu-perft --startpos --depth 15 --checkpoint b.txt --part-range 14495-28989
 ./build/gpu-perft --startpos --depth 15 --checkpoint a.txt --import b.txt
 ```
 
@@ -230,7 +234,7 @@ ssh. It checks out branch `main` there, builds it and copies the checkpoint to `
 every 30 seconds. If the machine is lost, the same job continues on the next one:
 
 ```bash
-scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-7438
+scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-12250
 scripts/remote_run.py a "ssh -p 23456 root@5.6.7.8"
 ```
 

@@ -153,6 +153,21 @@ void Checkpoint::load(std::istream &in, bool fixed_parts) {
   total(); // must not overflow
 }
 
+std::uint64_t Checkpoint::saved_plan(const std::string &path) {
+  std::ifstream file(path);
+  std::string line;
+  while (std::getline(file, line) && !line.starts_with("part ")) {
+    std::istringstream words(line);
+    std::string name, kind;
+    int depth = 0;
+    std::uint64_t plan = 0;
+    if (words >> name >> depth >> kind >> plan && name == "division" &&
+        kind == "plan")
+      return plan;
+  }
+  return 0;
+}
+
 unsigned Checkpoint::finished_parts() const {
   return unsigned(std::count(done.begin(), done.end(), true));
 }

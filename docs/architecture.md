@@ -231,9 +231,9 @@ repeat little. The cheaper levels above are repeated by several parts.
 
 The choice uses a 64-bit [key](../src/side_key.hpp) of the side that has just
 moved: its pieces on the first five ranks and its pawns on the second to fourth. A
-part is a set of keys that agree in some of the bits. Plans up to depth 16 leave out
-the fourth and fifth rank for pieces and use at most 28 bits, so that finished parts
-stay valid. One move changes few bits, so the
+part is a set of keys that agree in some of the bits. Older plans up to depth 16 left
+out the fourth and fifth rank for pieces and used at most 28 bits. Checkpoints made
+with them are recognized by their fingerprint and keep that plan. One move changes few bits, so the
 GPU can tell which earlier positions may still lead to a part and drop all others.
 It compares the key with that of the part. Each move puts at most one piece on a new
 square and takes one from an old square, and captures only take, so counting the wrong
@@ -248,10 +248,10 @@ These tests may keep useless positions but must never drop a useful one, which
 
 [plan_parts](../src/parts.cpp) lists what each side can reach by moving alone.
 The number of positions is close to the product of both, which predicts the size of
-a part. It splits parts until they should fit into 24 GB or have 28 bits. By this
-estimate, parts that stay too large hold 0.7% of the positions at startpos depth 15
-and 23% at depth 16. At depth 17 it is 1.1% in 969,472 parts, but would be 39% with
-the limits of the lower depths. One side can reach
+a part. It splits parts until they should fit into 24 GB. By this estimate, parts that
+stay too large hold 0.01% of the positions at startpos depth 16 in 196,001 parts, and
+1.1% at depth 17 in 969,472. With the older plan it was 22% at depth 16 in 119,019
+parts, and would be 39% at depth 17. One side can reach
 11.4 million boards in seven moves, so the last move is sampled there. The sample
 follows a hash of the child. Sampling parents instead counted many children several
 times, which made the depth 17 estimate 3.5 times too large. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.

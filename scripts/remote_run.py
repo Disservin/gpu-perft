@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run parts of a deep search on a rented machine and keep the checkpoint here.
 
-    scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-7438
+    scripts/remote_run.py a "ssh -p 12345 root@1.2.3.4" --depth 16 --parts 0-12250
 
 If the machine is lost, run the same job on the next one. The depth and parts
 are remembered, and the search continues from the local checkpoint:
@@ -324,7 +324,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("job", help="name of the job and its local files")
     parser.add_argument("ssh", help="the quoted ssh command of the machine")
     parser.add_argument("--depth", type=int)
-    parser.add_argument("--parts", help="first and last part, such as 0-7438")
+    parser.add_argument("--parts", help="first and last part, such as 0-12250")
     parser.add_argument("--branch", default="main", help="for new jobs, main by default")
     parser.add_argument(
         "--update",
@@ -342,7 +342,7 @@ def parse_args() -> argparse.Namespace:
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", args.job):
         parser.error("the job name may contain letters, digits, _ and -")
     if args.parts and not re.fullmatch(r"\d+(-\d+)?", args.parts):
-        parser.error("--parts expects two part numbers, such as 0-7438")
+        parser.error("--parts expects two part numbers, such as 0-12250")
     return args
 
 

@@ -32,6 +32,9 @@ public:
   Checkpoint(const Checkpoint &) = delete;
   Checkpoint &operator=(const Checkpoint &) = delete;
 
+  // The plan of an existing file, 0 if there is none. Does not check the file.
+  static std::uint64_t saved_plan(const std::string &path);
+
   unsigned parts() const { return key.parts; }
   bool finished(unsigned part) const { return done[part]; }
   unsigned finished_parts() const;

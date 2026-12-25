@@ -97,8 +97,17 @@ int main(int argc, char **argv) {
     expect_throw([&] { conflict.import(path); }, "conflicting import");
     std::filesystem::remove(other_path);
   }
+  expect(Checkpoint::saved_plan(path) == 0, "hash ranges have no plan");
   other = key;
-  other.plan = 5;
+  other.plan = ~std::uint64_t(0);
+  {
+    const std::string planned = path + ".planned";
+    std::filesystem::remove(planned);
+    expect(Checkpoint::saved_plan(planned) == 0, "no file has no plan");
+    Checkpoint(planned, other, true).save(1, 3, 1);
+    expect(Checkpoint::saved_plan(planned) == other.plan, "reads the plan");
+    std::filesystem::remove(planned);
+  }
   expect_throw([&] { Checkpoint(path, other, false); }, "other plan");
 
   const std::string text = read(path);

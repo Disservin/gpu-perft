@@ -1325,6 +1325,22 @@ std::vector<NodeCount> search_devices(const std::vector<Board> &boards,
   return total;
 }
 
+// The plan of the checkpoint or, for a new one, of the first import. Files up
+// to depth 16 may have the older plan. Everything else gets the current one.
+std::vector<KeyCube> choose_plan(const Board &board, int depth,
+                                 const GpuConfig &config) {
+  auto plan = plan_parts(board, depth);
+  std::uint64_t saved = Checkpoint::saved_plan(config.checkpoint);
+  if (!saved && !config.imports.empty())
+    saved = Checkpoint::saved_plan(config.imports.front());
+  if (saved && saved != plan_fingerprint(plan)) {
+    auto older = plan_parts(board, depth, false);
+    if (saved == plan_fingerprint(older))
+      return older;
+  }
+  return plan; // files with any other plan are refused later
+}
+
 // Searches the parts missing in the checkpoint. Every device takes the next one
 // when it is ready, so devices of different speed stay busy. Without a file the
 // parts are kept in memory only.
@@ -1337,7 +1353,7 @@ PartsResult search_parts(const std::vector<Board> &boards, int depth,
   const Share share = planned ? Share{} : divide(depth, config, false);
   std::vector<KeyCube> plan;
   if (planned)
-    plan = plan_parts(boards.front(), depth);
+    plan = choose_plan(boards.front(), depth, config);
   const bool fixed = config.checkpoint_parts > 0;
   Checkpoint checkpoint(config.checkpoint,
                         {.position = config.position,

@@ -15,7 +15,10 @@ constexpr int kPlanDepth = 4;
 // Divides a search of `depth` plies by the key of one side. The cubes cover all
 // keys without overlap, so every position belongs to exactly one part. Sizes
 // are estimates and affect only the speed. Every machine gets the same result.
-std::vector<KeyCube> plan_parts(const Board &board, int depth);
+// Checkpoints up to depth 16 may come from an older plan that left out some
+// bits of the key. Without `wide` it is made again. Deeper plans use all bits.
+std::vector<KeyCube> plan_parts(const Board &board, int depth,
+                                bool wide = true);
 
 // Divides parts further if a device cannot hold them. The pieces together count
 // the same paths as the part, so the plan stays valid.

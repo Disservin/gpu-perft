@@ -242,12 +242,12 @@ private:
   Node all;
 };
 
-std::vector<KeyCube> plan_parts(const Board &board, int depth) {
+std::vector<KeyCube> plan_parts(const Board &board, int depth, bool wide) {
   const int plies = depth - kPlanDepth;
   if (plies < 1)
     return {KeyCube{}};
-  // Finished parts of these depths must stay valid.
-  const bool narrow = depth <= 16;
+  // The older plan must never change, or its finished parts become invalid.
+  const bool narrow = depth <= 16 && !wide;
   const Planner planner(board, plies, narrow ? kNearKey : ~SideKey(0));
   const int max_bits = narrow ? 28 : kSideKeyBits;
   std::vector<Node> open{planner.everything()};

@@ -35,7 +35,8 @@ from pathlib import Path
 from remote_run import ROOT, ConnectionLost, Job, Machine, finished_parts, git
 
 DEPTH = 16
-PARTS = 119019
+PARTS = 196001
+OLDER_PARTS = 119019  # of the plan that searches started with before
 SLICES = "abcdefghijklmnop"
 BRANCH = "main"
 
@@ -211,10 +212,22 @@ def choose(
     return min(free, key=lambda offer: offer.price, default=None)
 
 
-def slice_range(name: str) -> range:
-    size = -(-PARTS // len(SLICES))
+def divide(parts: int, name: str) -> range:
+    size = -(-parts // len(SLICES))
     first = SLICES.index(name) * size
-    return range(first, min(first + size, PARTS))
+    return range(first, min(first + size, parts))
+
+
+def slice_range(directory: Path, name: str) -> range:
+    """The parts of a slice. All slices follow the plan of those already started."""
+    for other in SLICES:
+        path = directory / f"{other}.json"
+        if path.exists():
+            older = divide(OLDER_PARTS, other)
+            if json.loads(path.read_text())["parts"] == f"{older[0]}-{older[-1]}":
+                return divide(OLDER_PARTS, name)
+            break
+    return divide(PARTS, name)
 
 
 def count_finished(directory: Path, name: str) -> int:
@@ -222,11 +235,11 @@ def count_finished(directory: Path, name: str) -> int:
     if not path.exists():
         return 0
     done = finished_parts(path.read_bytes())
-    return sum(part in done for part in slice_range(name))
+    return sum(part in done for part in slice_range(directory, name))
 
 
 def count_left(directory: Path, name: str) -> int:
-    return len(slice_range(name)) - count_finished(directory, name)
+    return len(slice_range(directory, name)) - count_finished(directory, name)
 
 
 def is_watched(directory: Path, name: str) -> bool:
@@ -249,7 +262,7 @@ def open_slices(args: argparse.Namespace, busy: set[str]) -> list[str]:
         for name in args.slices
         if name not in busy and not is_watched(args.dir, name)
     }
-    names = [name for name in counts if counts[name] < len(slice_range(name))]
+    names = [name for name in counts if counts[name] < len(slice_range(args.dir, name))]
     return sorted(names, key=lambda name: (counts[name] == 0, name))
 
 
@@ -353,7 +366,7 @@ class Rental:
 
     def start(self, args: argparse.Namespace, address: tuple[str, int]) -> None:
         self.address = address
-        parts = slice_range(self.name)
+        parts = slice_range(args.dir, self.name)
         self.log = args.dir / f"{self.name}.log"
         with open(self.log, "a") as log:
             self.log_start = log.seek(0, os.SEEK_END)
@@ -435,7 +448,7 @@ class Runner:
 
     def check(self, rental: Rental, row: dict | None) -> None:
         if rental.watcher and rental.watcher.poll() is not None:
-            total = len(slice_range(rental.name))
+            total = len(slice_range(self.args.dir, rental.name))
             finished = count_finished(self.args.dir, rental.name) == total
             if rental.watcher.returncode == 0 and finished:
                 self.end(rental, "finished", copy=False)
@@ -504,7 +517,8 @@ class Runner:
         del self.rentals[rental.instance]
         destroy(rental.instance)
         parts = count_finished(self.args.dir, rental.name)
-        say(f"{rental.name}: {reason}, {parts}/{len(slice_range(rental.name))} parts")
+        total = len(slice_range(self.args.dir, rental.name))
+        say(f"{rental.name}: {reason}, {parts}/{total} parts")
         if avoid:
             self.avoided[rental.offer.machine] = math.inf
         if parts > rental.parts:
@@ -585,7 +599,8 @@ class Runner:
                 state = "searching"
             say(
                 f"{rental.name}: {count_finished(self.args.dir, rental.name)}"
-                f"/{len(slice_range(rental.name))} parts, {rental.offer.gpus}x {GPU},"
+                f"/{len(slice_range(self.args.dir, rental.name))} parts,"
+                f" {rental.offer.gpus}x {GPU},"
                 f" ${price:.2f}/h, {state}"
             )
         speeds = f", {total_speed:,.0f} tnps" if total_speed else ""

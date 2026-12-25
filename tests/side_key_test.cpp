@@ -26,15 +26,22 @@ int main(int argc, char **argv) {
   std::string error;
   parse_fen(kStartPosFen, start, error);
   const auto parts = plan_parts(start, 13);
-  for (int i = 0; i < 20000; ++i) {
-    const SideKey key = random64();
-    int owners = 0;
-    for (const KeyCube &part : parts)
-      owners += part.contains(key);
-    if (owners != 1) {
-      std::cerr << "key " << key << " has " << owners << " parts\n";
-      return 1;
+  for (const auto &plan : {parts, plan_parts(start, 13, false)})
+    for (int i = 0; i < 20000; ++i) {
+      const SideKey key = random64();
+      int owners = 0;
+      for (const KeyCube &part : plan)
+        owners += part.contains(key);
+      if (owners != 1) {
+        std::cerr << "key " << key << " has " << owners << " parts\n";
+        return 1;
+      }
     }
+  // Finished parts of depth 16 are only valid for this plan.
+  if (plan_fingerprint(plan_parts(start, 16, false)) !=
+      8553001227202522383ULL) {
+    std::cerr << "the plan of depth 16 has changed\n";
+    return 1;
   }
   // Indices are unique and can be turned back into pawns.
   for (int i = 0; i < 100; ++i) {
