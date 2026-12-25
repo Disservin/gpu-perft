@@ -131,16 +131,16 @@ by ours, so above 1× gpu-perft is faster.
 
 | Depth | gpu-perft | perft_gpu_2026 | Ratio |
 | ---: | ---: | ---: | ---: |
-| 8 | 0.200 s | 0.023 s | 0.12× |
-| 9 | 0.326 s | 0.302 s | 0.93× |
-| 10 | 1.74 s | 3.89 s | 2.2× |
-| 11 | 14.2 s | 57.9 s | 4.1× |
+| 8 | 0.200 s | 0.016 s | 0.08× |
+| 9 | 0.304 s | 0.214 s | 0.70× |
+| 10 | 1.32 s | 2.97 s | 2.3× |
+| 11 | 11.3 s | 40.9 s | 3.6× |
 
-The perft_gpu_2026 times are the ones it prints, from a release build of commit
-`cb18c41` on a machine with 20 GB of memory available to WSL. They are medians of
-three runs, except for single runs at depth 11 and at depth 10 without TT. Our
-depth 11 time is a median of three. With TT it used `-ld 8`, as in its own RTX 4090
-results. The two programs time different things. Our times include about 0.15 s of
+Our times are from commit `6eb021b`. The perft_gpu_2026 times are the ones it prints,
+from a release build of commit `9983668` with the MSVC-only `/Zc:preprocessor` flags
+removed so that it compiles on Linux, on a machine with 20 GB of memory available to
+WSL. All are medians of three runs, except for a single perft_gpu_2026 run at depth
+11. It used `-ld 8`, as in its own RTX 4090 results. The two programs time different things. Our times include about 0.15 s of
 CUDA startup, while perft_gpu_2026 leaves out its startup and table allocation. It
 also searches all lower depths first and keeps their table entries. This matters
 most at depths 8 and 9.
@@ -148,7 +148,8 @@ most at depths 8 and 9.
 ### Without TT
 
 `--no-cache` visits every path. RTX 4090, from before the merging of queued moves.
-The TT gain is this time divided by the one with TT above:
+The TT gain is this time divided by the one with TT in the [GPUs](#gpus) and
+[other positions](#other-positions) tables:
 
 | Position | Depth | gpu-perft | Speed | TT gain | perft_gpu_2026 | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -161,7 +162,8 @@ The TT gain is this time divided by the one with TT above:
 
 Startpos 9 and 10, Position 3 depth 10 and Kiwipete depth 7 without TT are medians
 of three runs. The other gpu-perft times of these searches, with and without TT, are
-single runs.
+single runs. The perft_gpu_2026 times without TT are from its older commit `cb18c41`,
+a median of three runs except for a single run at depth 10.
 
 ## Build
 
