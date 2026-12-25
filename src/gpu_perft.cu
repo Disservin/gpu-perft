@@ -951,7 +951,7 @@ private:
     for (unsigned done = 0; done < n;) {
       set_plies_left(depth);
       // No chunk can overflow the table, even at maximum fanout. Chunks shrink
-      // as it fills up.
+      // as it fills up. Small ones make the host wait for the device too often.
       const unsigned room = shared.limit - shared.count;
       if (room < shared.limit / 32) {
         if (ws.overlapping && !may_overflow(depth))
@@ -962,7 +962,7 @@ private:
         continue;
       }
       const unsigned chunk =
-          std::min({n - done, 1u << 17, room / unsigned(kMaxMoves)});
+          std::min({n - done, 1u << 20, room / unsigned(kMaxMoves)});
       const auto begin = std::chrono::steady_clock::now();
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
