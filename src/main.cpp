@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "chess.hpp"
+#include "cli.hpp"
 #include "perft.hpp"
 
 namespace {
@@ -52,18 +53,6 @@ struct Options {
   std::string gpus;
   PerftConfig config;
 };
-
-struct UsageError : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-
-int parse_int(const std::string &name, const std::string &text) {
-  try {
-    return std::stoi(text);
-  } catch (const std::logic_error &) {
-    throw UsageError(name + " expects a number");
-  }
-}
 
 Options parse_options(int argc, char **argv) {
   Options options;
@@ -135,75 +124,6 @@ Options parse_options(int argc, char **argv) {
   if (!options.help && options.depth < 0)
     throw UsageError("--depth is required");
   return options;
-}
-
-// Published counts from the start position, used only to show progress.
-double known_nodes(const std::string &fen, int depth) {
-  if (fen != kStartPosFen)
-    return 0;
-  switch (depth) {
-  case 9:
-    return 2439530234167.0;
-  case 10:
-    return 69352859712417.0;
-  case 11:
-    return 2097651003696806.0;
-  case 12:
-    return 62854969236701747.0;
-  case 13:
-    return 1981066775000396239.0;
-  case 14:
-    return 61885021521585529237.0;
-  case 15:
-    return 2015099950053364471960.0;
-  default:
-    return 0;
-  }
-}
-
-// Accepts "all" or comma-separated device numbers. Empty selects device 0.
-std::vector<int> parse_gpus(const std::string &text,
-                            const std::vector<DeviceInfo> &devices) {
-  std::vector<int> ids;
-  if (text.empty())
-    return {0};
-  if (text == "all") {
-    for (std::size_t i = 0; i < devices.size(); ++i)
-      if (devices[i].available)
-        ids.push_back(int(i));
-    return ids;
-  }
-  std::istringstream items(text + ',');
-  for (std::string item; std::getline(items, item, ',');) {
-    const bool number =
-        !item.empty() && item.size() <= 4 &&
-        item.find_first_not_of("0123456789") == std::string::npos;
-    const std::size_t id = number ? std::stoul(item) : devices.size();
-    if (id >= devices.size() || !devices[id].available)
-      throw std::invalid_argument(
-          "--gpus expects \"all\" or a list of device numbers from 0 to " +
-          std::to_string(devices.size() - 1) + ", such as 0,1");
-    ids.push_back(int(id));
-  }
-  return ids;
-}
-
-// Selects and prints the devices.
-void prepare_devices(const std::string &gpus, GpuConfig &config) {
-  const auto devices = query_devices();
-  if (devices.empty() || !devices[0].available)
-    throw std::runtime_error(
-        "No CUDA device available, use --cpu or run on a CUDA host");
-  config.devices = parse_gpus(gpus, devices);
-  const bool several = config.devices.size() > 1;
-  if (several && !config.packed)
-    throw std::invalid_argument("Several GPUs require packed positions");
-  for (const int id : config.devices) {
-    const DeviceInfo &device = devices[id];
-    std::cout << "Device" << (several ? " " + std::to_string(id) : "") << ": "
-              << device.name << " (sm_" << device.major << device.minor
-              << ")\n";
-  }
 }
 
 std::string format_rate(double nps) {

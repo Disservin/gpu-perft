@@ -227,7 +227,7 @@ Long searches can report their state to stderr every five seconds:
 ```
 
 On a terminal the lines are updated in place, unless `--timing` prints between
-them. The time left is based on the known totals for startpos depths 9 to 15.
+them. The time left is based on the known totals for startpos up to depth 16.
 Other searches use the estimated sizes of finished parts, and show no time left
 if they are not divided into parts. Times are in hours, minutes and seconds. The
 second line only appears for searches in parts. Oversized parts did not fit into
@@ -305,6 +305,36 @@ Run the GPU regression tests for totals and split mode with
 ```bash
 ctest --test-dir build --output-on-failure
 ```
+
+## Estimates
+
+[mcperft](mcperft) estimates totals from random games, for depths that take too long to count
+or to check a finished count. It is built together with `gpu-perft`:
+
+```bash
+./build/mcperft --startpos --depth 16
+./build/mcperft --startpos --depth 16 --seconds 600 --seed 2 --progress
+./build/mcperft --fen "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1" --depth 12 --games 10000000
+```
+
+Every game plays random legal moves, all equally likely, and multiplies the numbers
+of legal moves. The last plies are counted exactly. From the start position the known
+totals of lower depths make the estimate much more precise.
+
+| Option | Meaning |
+| --- | --- |
+| `--seconds <n>` | Stop after the batch that reaches this time, 60 by default |
+| `--games <n>` | Stop after this many games, without a time limit unless `--seconds` is given too |
+| `--exact-plies <n>` | Last plies to count exactly, 4 by default |
+| `--seed <n>` | Selects the random games, 1 by default. Use another one for independent games |
+| `--batch <n>` | Games to play at once, 1,048,576 by default |
+| `--no-controls` | Do not use the known totals of lower depths |
+| `--cpu`, `--gpus`, `--progress` | As in `gpu-perft` |
+
+It prints the estimate with its standard error and, if the total is known, the
+difference. Equal positions are never merged and there are no parts, so an estimate
+checks both. It uses the same move generator as `gpu-perft` and cannot reveal errors
+in that.
 
 ## Traversal
 

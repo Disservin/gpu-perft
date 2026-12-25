@@ -13,26 +13,30 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures")
 endif()
 
-add_executable(gpu-perft
-  src/main.cpp
+find_package(Threads REQUIRED)
+
+# Everything that the programs share.
+add_library(perft-core STATIC
   src/chess.cpp
-  src/perft.cpp
   src/checkpoint.cpp
+  src/cli.cpp
+  src/gpu_perft.cu
   src/node_count.cpp
   src/parts.cpp
+  src/perft.cpp
   src/progress.cpp
-  src/gpu_perft.cu
 )
+target_link_libraries(perft-core PUBLIC Threads::Threads)
+target_include_directories(perft-core PUBLIC src)
+target_compile_features(perft-core PUBLIC cxx_std_20 cuda_std_20)
+target_compile_options(perft-core PUBLIC -O3)
 
-find_package(Threads REQUIRED)
-target_link_libraries(gpu-perft PRIVATE Threads::Threads)
-target_include_directories(gpu-perft PRIVATE src)
-target_compile_features(gpu-perft PRIVATE cxx_std_20 cuda_std_20)
+add_executable(gpu-perft src/main.cpp)
+target_link_libraries(gpu-perft PRIVATE perft-core)
 
-target_compile_options(gpu-perft PRIVATE
-  $<$<COMPILE_LANGUAGE:CXX>:-O3>
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3>
-)
+# Estimates totals from random games.
+add_executable(mcperft mcperft/main.cpp mcperft/controlled_mean.cpp)
+target_link_libraries(mcperft PRIVATE perft-core)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -54,6 +58,20 @@ if(BUILD_TESTING)
   target_include_directories(side-key-test PRIVATE src)
   target_compile_options(side-key-test PRIVATE -O2)
   add_test(NAME cpu_side_keys COMMAND side-key-test 1000)
+
+  add_executable(controlled-mean-test
+    tests/controlled_mean_test.cpp mcperft/controlled_mean.cpp)
+  target_include_directories(controlled-mean-test PRIVATE mcperft)
+  add_test(NAME cpu_controlled_mean COMMAND controlled-mean-test)
+
+  # The estimates have to be within four standard errors of the known total.
+  function(add_estimate_test name)
+    add_test(NAME ${name} COMMAND mcperft --seed 1 ${ARGN})
+    set_tests_properties(${name} PROPERTIES
+      PASS_REGULAR_EXPRESSION "[(][+-][0-3][.][0-9]+ standard errors[)]")
+  endfunction()
+  add_estimate_test(cpu_estimate --depth 7 --exact-plies 2 --games 200000 --cpu)
+  add_estimate_test(gpu_estimate --depth 10 --games 200000)
 
   # Runs gpu-perft with the remaining arguments and checks the node count.
   function(add_perft_test name nodes)

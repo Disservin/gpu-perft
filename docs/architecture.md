@@ -47,8 +47,13 @@ flowchart TD
 | `checkpoint.cpp` | Finished parts of long searches |
 | `progress.cpp` | Reports of `--progress` |
 | `gpu_perft.cu` | Memory, scheduling and several GPUs |
+| `cli.cpp` | Choice of devices and known totals, shared by both programs |
 
 All `chess_*` headers run on both the CPU and the GPU.
+
+The separate program `mcperft` is in [mcperft](../mcperft). `main.cpp` plays the random
+games and `controlled_mean.cpp` turns them into an estimate. It uses the move generator
+and GPU searches from `src`.
 
 ## How a search runs
 
