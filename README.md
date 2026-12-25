@@ -64,8 +64,20 @@ The same as speeds, where *(est.)* again marks estimates:
 
 ### Depth 16
 
-Depth 16 has not been run completely. These are readings from unfinished
-[slices](#run) of the start position, which is divided into 16 of them:
+The start position has been searched completely at depth 16, in 119,019 parts:
+
+| Nodes | Summed run time | Speed |
+| ---: | ---: | ---: |
+| 65,073,183,621,178,338,658,272 | 418,116 s (116 h 9 min) | 156,000 tnps |
+
+The parts were divided into 16 [slices](#run), which ran on rented machines, mostly
+with RTX 5090s. The time is the sum of the run times of all slices. Several slices ran
+at once, so the search finished sooner than that. The number of GPUs also changed
+between 1 and 16 per slice, so the speed is an average per machine and not per GPU.
+Whole slices averaged 105,000 to 218,000 tnps. They used different commits, from
+`a158cd7` to `ed0cbf4`.
+
+These are readings from single machines while their slices were unfinished:
 
 | GPUs | Average speed | Per GPU | Last 5 minutes |
 | --- | ---: | ---: | ---: |
