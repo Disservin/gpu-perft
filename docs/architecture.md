@@ -47,13 +47,19 @@ flowchart TD
 | `checkpoint.cpp` | Finished parts of long searches |
 | `progress.cpp` | Reports of `--progress` |
 | `gpu_perft.cu` | Memory, scheduling and several GPUs |
-| `cli.cpp` | Choice of devices and known totals, shared by both programs |
+| `devices.cpp` | Choice of devices |
+| `cli.cpp` | Known totals and parsing of numbers, shared by all programs |
 
 All `chess_*` headers run on both the CPU and the GPU.
 
 The separate program `mcperft` is in [mcperft](../mcperft). `main.cpp` plays the random
 games and `controlled_mean.cpp` turns them into an estimate. It uses the move generator
 and GPU searches from `src`.
+
+`mcperft-cpu` and `mcperft-chess-library` do the same without CUDA. Both consist of the
+driver `cpu_estimate.hpp` and a class that plays and counts: `native_game.hpp` uses the
+move generator from `src`, `library_game.hpp` the independent one in
+[perft/chess.hpp](../perft/chess.hpp). `cpu_games_test` compares the two.
 
 ## How a search runs
 

@@ -23,6 +23,9 @@ public:
   // Expects one entry per control, followed by the value.
   void add(std::span<const double> sample);
 
+  // Adds all samples of another mean with the same controls.
+  void merge(const ControlledMean &other);
+
   std::size_t samples() const { return count; }
   // Requires at least two samples more than there are controls.
   Estimate estimate() const;

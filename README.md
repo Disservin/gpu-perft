@@ -130,6 +130,9 @@ cmake --build build -j
 By default, CMake uses `native` for `CMAKE_CUDA_ARCHITECTURES`.
 Override it if you want a non-native or multi-architecture build.
 
+`-DGPU_PERFT_CUDA=OFF` builds only the [CPU estimators](#without-a-gpu) and the CPU
+tests, and does not need CUDA.
+
 ## Run
 
 Start position:
@@ -289,6 +292,28 @@ It prints the estimate with its standard error and, if the total is known, the
 difference. Equal positions are never merged and there are no parts, so an estimate
 checks both. It uses the same move generator as `gpu-perft` and cannot reveal errors
 in that.
+
+### Without a GPU
+
+Two more programs estimate on all CPU cores and do not need CUDA:
+
+```bash
+./build/mcperft-cpu --startpos --depth 16
+./build/mcperft-chess-library --startpos --depth 16 --seconds 600 --progress
+```
+
+- `mcperft-cpu` uses the move generator of `gpu-perft`, including its counting of two
+  plies at once.
+- `mcperft-chess-library` uses [chess.hpp](perft/chess.hpp) from
+  [chess-library](https://github.com/Disservin/chess-library). It is slower, but it can
+  reveal errors in the move generator of `gpu-perft`.
+
+They take the options above except `--batch`, `--cpu` and `--gpus`, and `--threads <n>`,
+which is all threads by default. With `--games` the result does not depend on the number
+of threads. `--exact-plies` is 2 by default, which was the most precise for a given time.
+
+They are compiled for the CPU of the build machine. Use `-DGPU_PERFT_NATIVE=OFF` if they
+have to run on others.
 
 ## Traversal
 

@@ -1,25 +1,48 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(gpu_perft LANGUAGES CXX CUDA)
+project(gpu_perft LANGUAGES CXX)
+
+option(GPU_PERFT_CUDA "Build the programs that use the GPU" ON)
+option(GPU_PERFT_NATIVE
+  "Let the CPU programs use all instructions of this machine" ON)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Threads REQUIRED)
+
+# Estimates totals from random games without the GPU. All sources are compiled
+# for each program, because the options of the core differ.
+function(add_cpu_estimator name main)
+  add_executable(${name} ${main} mcperft/options.cpp
+    mcperft/controlled_mean.cpp src/chess.cpp src/cli.cpp)
+  target_link_libraries(${name} PRIVATE Threads::Threads)
+  target_include_directories(${name} PRIVATE src mcperft)
+  target_compile_options(${name} PRIVATE -O3)
+  if(GPU_PERFT_NATIVE)
+    target_compile_options(${name} PRIVATE -march=native)
+  endif()
+endfunction()
+add_cpu_estimator(mcperft-cpu mcperft/cpu_main.cpp)
+# Generates moves with perft/chess.hpp instead.
+add_cpu_estimator(mcperft-chess-library mcperft/library_main.cpp)
+
+if(GPU_PERFT_CUDA)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures")
 endif()
-
-find_package(Threads REQUIRED)
+enable_language(CUDA)
 
 # Everything that the programs share.
 add_library(perft-core STATIC
   src/chess.cpp
   src/checkpoint.cpp
   src/cli.cpp
+  src/devices.cpp
   src/gpu_perft.cu
   src/node_count.cpp
   src/parts.cpp
@@ -35,8 +58,10 @@ add_executable(gpu-perft src/main.cpp)
 target_link_libraries(gpu-perft PRIVATE perft-core)
 
 # Estimates totals from random games.
-add_executable(mcperft mcperft/main.cpp mcperft/controlled_mean.cpp)
+add_executable(mcperft mcperft/main.cpp mcperft/options.cpp
+  mcperft/controlled_mean.cpp)
 target_link_libraries(mcperft PRIVATE perft-core)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
@@ -64,14 +89,28 @@ if(BUILD_TESTING)
   target_include_directories(controlled-mean-test PRIVATE mcperft)
   add_test(NAME cpu_controlled_mean COMMAND controlled-mean-test)
 
+  # Checks the counts of both CPU estimators against each other.
+  add_executable(cpu-games-test tests/cpu_games_test.cpp src/chess.cpp)
+  target_include_directories(cpu-games-test PRIVATE src mcperft)
+  target_compile_options(cpu-games-test PRIVATE -O2)
+  add_test(NAME cpu_games COMMAND cpu-games-test)
+
   # The estimates have to be within four standard errors of the known total.
-  function(add_estimate_test name)
-    add_test(NAME ${name} COMMAND mcperft --seed 1 ${ARGN})
+  function(add_estimate_test name program)
+    add_test(NAME ${name} COMMAND ${program} --seed 1 ${ARGN})
     set_tests_properties(${name} PROPERTIES
       PASS_REGULAR_EXPRESSION "[(][+-][0-3][.][0-9]+ standard errors[)]")
   endfunction()
-  add_estimate_test(cpu_estimate --depth 7 --exact-plies 2 --games 200000 --cpu)
-  add_estimate_test(gpu_estimate --depth 10 --games 200000)
+  set(small --depth 7 --exact-plies 2 --games 200000)
+  add_estimate_test(cpu_estimate_native mcperft-cpu ${small})
+  add_estimate_test(cpu_estimate_library mcperft-chess-library ${small})
+
+  # Everything below needs the GPU programs.
+  if(NOT GPU_PERFT_CUDA)
+    return()
+  endif()
+  add_estimate_test(cpu_estimate mcperft ${small} --cpu)
+  add_estimate_test(gpu_estimate mcperft --depth 10 --games 200000)
 
   # Runs gpu-perft with the remaining arguments and checks the node count.
   function(add_perft_test name nodes)

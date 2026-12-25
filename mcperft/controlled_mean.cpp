@@ -33,6 +33,24 @@ void ControlledMean::add(std::span<const double> sample) {
       product(i, j) += deviations[i] * (sample[j] - means[j]);
 }
 
+void ControlledMean::merge(const ControlledMean &other) {
+  if (other.control_means != control_means)
+    throw std::invalid_argument("The means have different controls");
+  if (other.count == 0)
+    return;
+  const double all = double(count + other.count);
+  const double share = double(other.count) / all;
+  for (std::size_t i = 0; i < means.size(); ++i)
+    deviations[i] = other.means[i] - means[i];
+  for (std::size_t i = 0; i < means.size(); ++i)
+    for (std::size_t j = i; j < means.size(); ++j)
+      product(i, j) += other.products[i * means.size() + j] +
+                       deviations[i] * deviations[j] * double(count) * share;
+  for (std::size_t i = 0; i < means.size(); ++i)
+    means[i] += deviations[i] * share;
+  count += other.count;
+}
+
 // Eliminates one control after the other from the value. What is left of the
 // value's own product is the variance that the controls do not explain.
 Estimate ControlledMean::estimate() const {

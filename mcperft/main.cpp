@@ -10,13 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <functional>
-#include <iomanip>
 #include <iostream>
 #include <limits>
-#include <map>
 #include <random>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +21,7 @@
 #include "chess_movegen.hpp"
 #include "cli.hpp"
 #include "controlled_mean.hpp"
+#include "options.hpp"
 #include "perft.hpp"
 
 namespace {
@@ -52,77 +49,28 @@ Options:
   --help               Print this text
 )";
 
-constexpr int kDefaultSeconds = 60;
 constexpr int kDefaultExactPlies = 4;
 constexpr auto kProgressInterval = std::chrono::seconds(5);
 // Each block has its own random numbers, so that the games do not depend on
 // the number of threads.
 constexpr std::size_t kBlockSize = 1024;
 
-struct Options {
-  std::string fen = kStartPosFen;
-  int depth = -1;
-  int exact_plies = 0; // 0 selects the default
-  int seconds = 0;     // 0 for no limit
-  int games = 0;       // 0 for no limit
-  int seed = 1;
+struct GpuOptions : Options {
   int batch = 1 << 20;
-  bool controls = true;
   bool use_gpu = true;
-  bool progress = false;
-  bool help = false;
   std::string gpus;
 };
 
-Options parse_options(int argc, char **argv) {
-  Options options;
-  const std::map<std::string, std::function<void()>> flags = {
-      {"--startpos", [&] { options.fen = kStartPosFen; }},
-      {"--no-controls", [&] { options.controls = false; }},
-      {"--cpu", [&] { options.use_gpu = false; }},
-      {"--progress", [&] { options.progress = true; }},
-      {"--help", [&] { options.help = true; }},
-      {"-h", [&] { options.help = true; }},
-  };
-  const std::map<std::string, std::string *> strings = {
-      {"--fen", &options.fen},
-      {"--gpus", &options.gpus},
-  };
-  const std::map<std::string, int *> numbers = {
-      {"--depth", &options.depth},     {"--exact-plies", &options.exact_plies},
-      {"--seconds", &options.seconds}, {"--games", &options.games},
-      {"--seed", &options.seed},       {"--batch", &options.batch},
-  };
-
-  for (int i = 1; i < argc && !options.help; ++i) {
-    const std::string arg = argv[i];
-    const bool has_value = i + 1 < argc;
-    if (const auto flag = flags.find(arg); flag != flags.end())
-      flag->second();
-    else if (const auto text = strings.find(arg);
-             text != strings.end() && has_value)
-      *text->second = argv[++i];
-    else if (const auto number = numbers.find(arg);
-             number != numbers.end() && has_value) {
-      *number->second = parse_int(arg, argv[++i]);
-      if (*number->second < 1)
-        throw UsageError(arg + " expects a positive number");
-    } else
-      throw UsageError("Unknown or incomplete argument: " + arg);
-  }
-  if (options.help)
-    return options;
-
-  if (options.depth < 2)
-    throw UsageError("--depth is required and has to be at least 2");
-  if (!options.exact_plies)
-    options.exact_plies = std::min(kDefaultExactPlies, options.depth - 1);
-  if (options.exact_plies >= options.depth)
-    throw UsageError("--exact-plies has to be lower than --depth");
-  if (!options.use_gpu && !options.gpus.empty())
+GpuOptions parse_gpu_options(int argc, char **argv) {
+  GpuOptions options;
+  ExtraArguments extra;
+  extra.flags["--cpu"] = [&] { options.use_gpu = false; };
+  extra.strings["--gpus"] = &options.gpus;
+  extra.numbers["--batch"] = &options.batch;
+  static_cast<Options &>(options) =
+      parse_options(argc, argv, kDefaultExactPlies, extra);
+  if (!options.help && !options.use_gpu && !options.gpus.empty())
     throw UsageError("--gpus cannot be combined with --cpu");
-  if (!options.seconds && !options.games)
-    options.seconds = kDefaultSeconds;
   return options;
 }
 
@@ -196,7 +144,7 @@ std::vector<NodeCount> count_boards(const std::vector<Board> &boards, int depth,
 // known. Those are the controls.
 class Sampler {
 public:
-  Sampler(const Board &root, const Options &options, const GpuConfig &gpu)
+  Sampler(const Board &root, const GpuOptions &options, const GpuConfig &gpu)
       : root(root), options(options), gpu(gpu),
         random_plies(options.depth - options.exact_plies),
         exact_depths(find_exact_depths(options)),
@@ -253,7 +201,7 @@ private:
   }
 
   Board root;
-  Options options;
+  GpuOptions options;
   GpuConfig gpu;
   int random_plies;
   std::vector<int> exact_depths;
@@ -261,44 +209,8 @@ private:
   std::uint64_t batches = 0;
 };
 
-std::string percent(double fraction) {
-  std::ostringstream out;
-  out << std::setprecision(2) << 100 * fraction << "%";
-  return out.str();
-}
-
-std::string format_estimate(const Estimate &estimate) {
-  std::ostringstream out;
-  out << std::scientific << std::setprecision(7) << estimate.mean << " +- "
-      << std::setprecision(1) << estimate.standard_error << " ("
-      << percent(estimate.standard_error / estimate.mean) << ")";
-  return out.str();
-}
-
-void print_result(const Sampler &sampler, const Options &options,
-                  double seconds) {
-  const Estimate estimate = sampler.estimate();
-  std::cout << "games: " << sampler.games() << "\n"
-            << "controls: " << sampler.controls() << "\n"
-            << "estimate: " << format_estimate(estimate) << "\n";
-  const double known = known_nodes(options.fen, options.depth);
-  if (known > 0) {
-    const double difference = estimate.mean - known;
-    std::cout << "known: " << std::scientific << std::setprecision(7) << known
-              << "\n"
-              << "difference: " << std::showpos << std::defaultfloat
-              << std::setprecision(2) << 100 * difference / known << "%";
-    if (estimate.standard_error > 0)
-      std::cout << " (" << std::fixed << std::setprecision(2)
-                << difference / estimate.standard_error << " standard errors)";
-    std::cout << std::noshowpos << "\n";
-  }
-  std::cout << "time: " << std::fixed << std::setprecision(3) << seconds
-            << " s\n";
-}
-
 void run(int argc, char **argv) {
-  const Options options = parse_options(argc, argv);
+  const GpuOptions options = parse_gpu_options(argc, argv);
   if (options.help) {
     std::cout << kUsage;
     return;
@@ -336,7 +248,8 @@ void run(int argc, char **argv) {
     }
   } while (sampler.games() < limit &&
            (!options.seconds || elapsed() < options.seconds));
-  print_result(sampler, options, elapsed());
+  print_result(sampler.estimate(), sampler.games(), sampler.controls(), options,
+               elapsed());
 }
 
 } // namespace
