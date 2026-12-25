@@ -16,38 +16,27 @@ Modern CUDA chess perft prototype with:
 All gpu-perft times are for the whole search, including about 0.15 s of CUDA
 startup, which dominates the short ones. The default mode merges equal positions
 in a transposition table (TT). Speeds divide all represented paths by the search
-time, so they include repeated positions that were searched only once. Times
-[without TT](#without-tt) are listed separately. A dash means not measured.
+time, so they include repeated positions that were searched only once. A dash means
+not measured or not applicable.
 
 ### GPUs
 
-Start position, on one GPU unless noted.
+Time and speed from the start position with TT, on one GPU unless noted.
 
 **Values marked *(est.)* are estimates and were never measured.** All others are
-measured. How they were estimated is described below the tables.
-
-| Depth | RTX 4090 | RTX 5090 | RTX PRO 6000 | GH200 | 4× GH200 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 0.200 s | 0.172 s | 0.129 s | *~0.3 s (est.)* | *~0.2 s (est.)* |
-| 9 | 0.326 s | 0.240 s | 0.196 s | *~0.5 s (est.)* | *~0.25 s (est.)* |
-| 10 | 1.74 s | 1.11 s | 0.968 s | 2.58 s | *~0.8 s (est.)* |
-| 11 | 14.2 s | 11.0 s | 9.91 s | *~26 s (est.)* | *~7 s (est.)* |
-| 12 | 154 s | 119 s | 107 s | *~320 s (est.)* | 79.7 s |
-| 13 | 25 min | *~17 min (est.)* | *~16 min (est.)* | *~47 min (est.)* | *~12 min (est.)* |
-
-The same as speeds, where *(est.)* again marks estimates:
+measured. How they were estimated is described below the table.
 
 | Depth | Nodes | RTX 4090 | RTX 5090 | RTX PRO 6000 | GH200 | 4× GH200 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 84,998,978,956 | 426 bnps | 493 bnps | 657 bnps | *~280 bnps (est.)* | *~400 bnps (est.)* |
-| 9 | 2,439,530,234,167 | 7.49 tnps | 10.2 tnps | 12.5 tnps | *~5 tnps (est.)* | *~10 tnps (est.)* |
-| 10 | 69,352,859,712,417 | 39.9 tnps | 62.3 tnps | 71.7 tnps | 26.9 tnps | *~90 tnps (est.)* |
-| 11 | 2,097,651,003,696,806 | 148 tnps | 190 tnps | 212 tnps | *~80 tnps (est.)* | *~300 tnps (est.)* |
-| 12 | 62,854,969,236,701,747 | 409 tnps | 530 tnps | 587 tnps | *~200 tnps (est.)* | 789 tnps |
-| 13 | 1,981,066,775,000,396,239 | 1335 tnps | *~1900 tnps (est.)* | *~2100 tnps (est.)* | *~700 tnps (est.)* | *~2800 tnps (est.)* |
+| 8 | 84,998,978,956 | 0.200 s<br>426 bnps | 0.172 s<br>493 bnps | 0.129 s<br>657 bnps | *~0.3 s (est.)<br>~280 bnps (est.)* | *~0.2 s (est.)<br>~400 bnps (est.)* |
+| 9 | 2,439,530,234,167 | 0.326 s<br>7.49 tnps | 0.240 s<br>10.2 tnps | 0.196 s<br>12.5 tnps | *~0.5 s (est.)<br>~5 tnps (est.)* | *~0.25 s (est.)<br>~10 tnps (est.)* |
+| 10 | 69,352,859,712,417 | 1.74 s<br>39.9 tnps | 1.11 s<br>62.3 tnps | 0.968 s<br>71.7 tnps | 2.58 s<br>26.9 tnps | *~0.8 s (est.)<br>~90 tnps (est.)* |
+| 11 | 2,097,651,003,696,806 | 14.2 s<br>148 tnps | 11.0 s<br>190 tnps | 9.91 s<br>212 tnps | *~26 s (est.)<br>~80 tnps (est.)* | *~7 s (est.)<br>~300 tnps (est.)* |
+| 12 | 62,854,969,236,701,747 | 154 s<br>409 tnps | 119 s<br>530 tnps | 107 s<br>587 tnps | *~320 s (est.)<br>~200 tnps (est.)* | 79.7 s<br>789 tnps |
+| 13 | 1,981,066,775,000,396,239 | 25 min<br>1335 tnps | *~17 min (est.)<br>~1900 tnps (est.)* | *~16 min (est.)<br>~2100 tnps (est.)* | *~47 min (est.)<br>~700 tnps (est.)* | *~12 min (est.)<br>~2800 tnps (est.)* |
 
 - RTX 4090: 24 GB. Depth 11 is a median of three runs, depths 12 and 13 are single
-  runs, and depths 8 to 10 are described [below](#without-tt). They come from
+  runs, and depths 8 to 10 are described [below](#tt-and-perft_gpu_2026). They come from
   different commits. Only depths 11 and 12 include the merging of queued moves, and
   they were measured while the machine ran slower than for the other rows.
   See the [comparison](docs/architecture.md#performance-baseline) of both versions.
@@ -62,108 +51,74 @@ The same as speeds, where *(est.)* again marks estimates:
   GPUs divide the work perfectly. Those for four GPUs at depths 8 and 9 are the least
   certain, since startup dominates them.
 
-### Depth 14
+### Depths 14 to 16
 
-The start position has been searched completely at depth 14, in 2,643 parts:
+The start position has been searched completely at depths 14, 15 and 16. The rows
+marked *partial* are readings from single machines during the depth 16 search, while
+their slices were unfinished.
 
-| GPUs | Nodes | Time | Speed |
-| --- | ---: | ---: | ---: |
-| A couple of GH200s | 61,885,021,521,585,529,237 | 6,611 s (1 h 50 min) | 9,360 tnps |
+| Depth | GPUs | Parts | Nodes | Time | Speed | Per GPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 14 | A couple of GH200s | 2,643 | 61,885,021,521,585,529,237 | 6,611 s (1 h 50 min) | 9,360 tnps | – |
+| 14 | 2× A100 PCIe 40 GB | 2,643 | 61,885,021,521,585,529,237 | 19,188 s (5 h 20 min) | 3,230 tnps | 1,610 tnps |
+| 15 | 2× A100 PCIe 40 GB | 20,283 | 2,015,099,950,053,364,471,960 | 218,498 s (60 h 42 min) | 9,220 tnps | 4,610 tnps |
+| 16 | Rented, mostly RTX 5090s | 119,019 | 65,073,183,621,178,338,658,272 | 418,116 s (116 h 9 min), summed | 156,000 tnps per machine | – |
+| 16, *partial* | 8× RTX 5090 | – | – | – | 273,000 tnps | 34,100 tnps |
+| 16, *partial* | 8× RTX PRO 6000 Blackwell Workstation Edition | – | – | – | 371,000 tnps | 46,400 tnps |
 
-The count matches the known total. The exact number of GPUs was not recorded, so there
-is no speed per GPU.
+- Depth 14: both counts match the known total. The exact number of GH200s was not
+  recorded, so there is no speed per GPU for them.
+- Depth 15: the count matches the known total. The search was interrupted and continued
+  from its checkpoint, and the time includes the 80,243 s before that. At the end one
+  GPU was idle while the other finished the last part, which took over 26 minutes.
+- Depth 16: the parts were divided into 16 [slices](#run), which ran on rented machines.
+  The time is the sum of the run times of all slices. Several slices ran at once, so the
+  search finished sooner than that. The number of GPUs also changed between 1 and 16 per
+  slice, so the speed is an average per machine and not per GPU. Whole slices averaged
+  105,000 to 218,000 tnps. They used different commits, from `a158cd7` to `ed0cbf4`.
+- *Partial*: average speeds of commit `b998e0b` for both cards, which may vary depending
+  on the part of the slice being processed. The RTX 5090s reached 326,000 tnps over the
+  last 5 minutes.
 
-### Depth 15
+### TT and perft_gpu_2026
 
-The start position has been searched completely at depth 15, in 20,283 parts:
+Searches with TT and without it (`--no-cache`, which visits every path) on the
+RTX 4090, compared with [perft_gpu_2026](https://github.com/ankan-ban/perft_gpu_2026)
+on the same card. The ratio is its time divided by ours, so above 1× gpu-perft is
+faster. The TT gain is our time without TT divided by the one with it.
 
-| GPUs | Nodes | Time | Speed | Per GPU |
-| --- | ---: | ---: | ---: | ---: |
-| 2× A100 PCIe 40 GB | 2,015,099,950,053,364,471,960 | 218,498 s (60 h 42 min) | 9,220 tnps | 4,610 tnps |
+| Position | Depth | gpu-perft<br>TT | perft_gpu_2026<br>TT | Ratio<br>TT | gpu-perft<br>no TT | perft_gpu_2026<br>no TT | Ratio<br>no TT | TT gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Startpos | 8 | 0.200 s | 0.016 s | 0.08× | 0.214 s<br>397 bnps | 0.101 s | 0.47× | 1.1× |
+| Startpos | 9 | 0.304 s | 0.214 s | 0.70× | 1.36 s<br>1.79 tnps | 2.70 s | 2.0× | 4.2× |
+| Startpos | 10 | 1.32 s | 2.97 s | 2.3× | 35.0 s<br>1.98 tnps | 93.6 s | 2.7× | 20× |
+| Startpos | 11 | 11.3 s | 40.9 s | 3.6× | – | – | – | – |
+| Kiwipete | 7 | 0.216 s<br>1.73 tnps | – | – | 0.307 s<br>1.22 tnps | – | – | 1.4× |
+| Kiwipete | 8 | 1.25 s<br>12.4 tnps | – | – | – | – | – | – |
+| Position 3 | 10 | 0.261 s<br>3.30 tnps | – | – | 1.80 s<br>479 bnps | – | – | 6.9× |
+| Position 3 | 11 | 0.605 s<br>24.2 tnps | – | – | 26.6 s<br>550 bnps | – | – | 44× |
 
-The count matches the known total. The search was interrupted and continued from its
-checkpoint, and the time includes the 80,243 s before that. At the end one GPU was idle
-while the other finished the last part, which took over 26 minutes.
+- Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`,
+  374,190,009,323 nodes at depth 7 and 15,493,944,087,984 at depth 8.
+- Position 3: `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1`, 860,322,602,309 nodes at
+  depth 10 and 14,621,463,323,674 at depth 11.
+- gpu-perft, startpos with TT: medians of three runs of commit `6eb021b`. The
+  [GPUs](#gpus) table has times from other commits, and the TT gain uses those.
+- gpu-perft, all others: from before the merging of queued moves. Startpos 9 and 10,
+  Position 3 depth 10 and Kiwipete depth 7 without TT are medians of three runs. The
+  rest are single runs, as are the startpos times at depths 8 to 10 in the
+  [GPUs](#gpus) table.
+- perft_gpu_2026 with TT: the times it prints, from a release build of commit `9983668`
+  with the MSVC-only `/Zc:preprocessor` flags removed so that it compiles on Linux, on a
+  machine with 20 GB of memory available to WSL. Medians of three runs, except for a
+  single run at depth 11. It used `-ld 8`, as in its own RTX 4090 results.
+- perft_gpu_2026 without TT: from its older commit `cb18c41`, a median of three runs
+  except for a single run at depth 10.
 
-### Depth 16
-
-The start position has been searched completely at depth 16, in 119,019 parts:
-
-| Nodes | Summed run time | Speed |
-| ---: | ---: | ---: |
-| 65,073,183,621,178,338,658,272 | 418,116 s (116 h 9 min) | 156,000 tnps |
-
-The parts were divided into 16 [slices](#run), which ran on rented machines, mostly
-with RTX 5090s. The time is the sum of the run times of all slices. Several slices ran
-at once, so the search finished sooner than that. The number of GPUs also changed
-between 1 and 16 per slice, so the speed is an average per machine and not per GPU.
-Whole slices averaged 105,000 to 218,000 tnps. They used different commits, from
-`a158cd7` to `ed0cbf4`.
-
-These are readings from single machines while their slices were unfinished:
-
-| GPUs | Average speed | Per GPU | Last 5 minutes |
-| --- | ---: | ---: | ---: |
-| 8× RTX 5090 | 273,000 tnps | 34,100 tnps | 326,000 tnps |
-| 8× RTX PRO 6000 Blackwell Workstation Edition | 371,000 tnps | 46,400 tnps | – |
-
-Commit `b998e0b` for both cards, speeds may vary depending on the part of the slice being processed.
-
-### Other positions
-
-RTX 4090, from before the merging of queued moves:
-
-| Position | Depth | Nodes | Time | Speed |
-| --- | ---: | ---: | ---: | ---: |
-| Kiwipete | 7 | 374,190,009,323 | 0.216 s | 1.73 tnps |
-| Kiwipete | 8 | 15,493,944,087,984 | 1.25 s | 12.4 tnps |
-| Position 3 | 10 | 860,322,602,309 | 0.261 s | 3.30 tnps |
-| Position 3 | 11 | 14,621,463,323,674 | 0.605 s | 24.2 tnps |
-
-- Kiwipete: `r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1`
-- Position 3: `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1`
-
-### Comparison with perft_gpu_2026
-
-Compared with [perft_gpu_2026](https://github.com/ankan-ban/perft_gpu_2026) from
-the start position on the same RTX 4090, both with TT. The ratio is its time divided
-by ours, so above 1× gpu-perft is faster.
-
-| Depth | gpu-perft | perft_gpu_2026 | Ratio |
-| ---: | ---: | ---: | ---: |
-| 8 | 0.200 s | 0.016 s | 0.08× |
-| 9 | 0.304 s | 0.214 s | 0.70× |
-| 10 | 1.32 s | 2.97 s | 2.3× |
-| 11 | 11.3 s | 40.9 s | 3.6× |
-
-Our times are from commit `6eb021b`. The perft_gpu_2026 times are the ones it prints,
-from a release build of commit `9983668` with the MSVC-only `/Zc:preprocessor` flags
-removed so that it compiles on Linux, on a machine with 20 GB of memory available to
-WSL. All are medians of three runs, except for a single perft_gpu_2026 run at depth
-11. It used `-ld 8`, as in its own RTX 4090 results. The two programs time different things. Our times include about 0.15 s of
-CUDA startup, while perft_gpu_2026 leaves out its startup and table allocation. It
-also searches all lower depths first and keeps their table entries. This matters
-most at depths 8 and 9.
-
-### Without TT
-
-`--no-cache` visits every path. RTX 4090, from before the merging of queued moves.
-The TT gain is this time divided by the one with TT in the [GPUs](#gpus) and
-[other positions](#other-positions) tables:
-
-| Position | Depth | gpu-perft | Speed | TT gain | perft_gpu_2026 | Ratio |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Startpos | 8 | 0.214 s | 397 bnps | 1.1× | 0.101 s | 0.47× |
-| Startpos | 9 | 1.36 s | 1.79 tnps | 4.2× | 2.70 s | 2.0× |
-| Startpos | 10 | 35.0 s | 1.98 tnps | 20× | 93.6 s | 2.7× |
-| Kiwipete | 7 | 0.307 s | 1.22 tnps | 1.4× | – | – |
-| Position 3 | 10 | 1.80 s | 479 bnps | 6.9× | – | – |
-| Position 3 | 11 | 26.6 s | 550 bnps | 44× | – | – |
-
-Startpos 9 and 10, Position 3 depth 10 and Kiwipete depth 7 without TT are medians
-of three runs. The other gpu-perft times of these searches, with and without TT, are
-single runs. The perft_gpu_2026 times without TT are from its older commit `cb18c41`,
-a median of three runs except for a single run at depth 10.
+With TT, the two programs time different things. Our times include about 0.15 s of CUDA
+startup, while perft_gpu_2026 leaves out its startup and table allocation. It also
+searches all lower depths first and keeps their table entries. This matters most at
+depths 8 and 9.
 
 ## Build
 
@@ -248,7 +203,7 @@ or belongs to another search is refused.
 From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
 they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 and
 20,283 at depth 15, mostly of a few seconds each. Depth 15 took 61 hours on
-[two A100s](#depth-15). Searches without a checkpoint are planned from depth 12 as
+[two A100s](#depths-14-to-16). Searches without a checkpoint are planned from depth 12 as
 well, or from depth 8 with `--plan`.
 
 `--checkpoint-parts <n>` divides by position hash into n parts instead, which
