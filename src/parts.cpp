@@ -37,7 +37,9 @@ struct SoloMoves {
   // Pairs of keys before and after the last move
   std::vector<std::pair<SideKey, SideKey>> steps;
 
-  SoloMoves(Board board, Color side, int moves) {
+  // Only the bits of the keys in `known` are set.
+  SoloMoves(Board board, Color side, int moves, SideKey known)
+      : known(known) {
     // Let the side play as White.
     if (side == Black)
       board = Position::pack(board, 0).reverse().unpack();
@@ -52,14 +54,16 @@ struct SoloMoves {
   }
 
 private:
+  SideKey known;
+
   static Board prepared(Board board) {
     board.side_to_move = White;
     board.ep_square = kNoSquare;
     return board;
   }
 
-  static SideKey key_of(const Board &board) {
-    return side_key(board.occupied[White], board.pieces[White][Pawn]);
+  SideKey key_of(const Board &board) const {
+    return side_key(board.occupied[White], board.pieces[White][Pawn]) & known;
   }
 
   void count(const std::vector<Board> &boards, double weight) {
@@ -142,13 +146,13 @@ struct Node {
 // Divides sets of keys, based on what both sides can reach.
 class Planner {
 public:
-  Planner(const Board &board, int plies) {
+  Planner(const Board &board, int plies, SideKey known) {
     const Color side =
         plies % 2 ? board.side_to_move : opposite(board.side_to_move);
     const int own = (plies + 1) / 2;
-    const SoloMoves mover(board, side, own);
+    const SoloMoves mover(board, side, own, known);
     const double others =
-        SoloMoves(board, opposite(side), plies - own).total.back();
+        SoloMoves(board, opposite(side), plies - own, known).total.back();
     auto step = mover.steps.begin();
     for (const auto &k : mover.keys[own - 1]) {
       Parent parent{k.weight * others, {}};
@@ -189,11 +193,9 @@ public:
     return part;
   }
 
-  // Both halves of a node, or nothing if it cannot be divided.
+  // Both halves of a node, or nothing if it is a single key.
   std::vector<Node> halves(const Node &node) const {
     const auto [divided, above] = sizes(node);
-    if (__builtin_popcountll(node.cube.mask) == kMaxCubeBits)
-      return {};
     double ones[kSideKeyBits]{};
     for (const auto &k : node.keys)
       for (SideKey bits = k.key; bits; bits &= bits - 1)
@@ -208,8 +210,7 @@ public:
           one |= next;
           zero |= ~next;
         }
-      for (SideKey bits = one & zero & ((SideKey(1) << kSideKeyBits) - 1); bits;
-           bits &= bits - 1)
+      for (SideKey bits = one & zero; bits; bits &= bits - 1)
         both[__builtin_ctzll(bits)] += parents[i].weight;
     }
     // Prefer an even division that needs few parents twice.
@@ -245,7 +246,10 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
   const int plies = depth - kPlanDepth;
   if (plies < 1)
     return {KeyCube{}};
-  const Planner planner(board, plies);
+  // Finished parts of these depths must stay valid.
+  const bool narrow = depth <= 16;
+  const Planner planner(board, plies, narrow ? kNearKey : ~SideKey(0));
+  const int max_bits = narrow ? 28 : kSideKeyBits;
   std::vector<Node> open{planner.everything()};
   std::vector<KeyCube> done;
   while (!open.empty()) {
@@ -253,7 +257,8 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
     open.pop_back();
     const auto [divided, above] = planner.sizes(node);
     std::vector<Node> halves;
-    if (divided > kMaxDivided || above > kMaxAbove)
+    if ((divided > kMaxDivided || above > kMaxAbove) &&
+        __builtin_popcountll(node.cube.mask) < max_bits)
       halves = planner.halves(node);
     if (halves.empty()) {
       node.cube.size = divided;
@@ -276,17 +281,34 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth) {
 
 PartSplitter::PartSplitter(const Board &board, int depth) {
   if (depth > kPlanDepth)
-    planner = std::make_unique<Planner>(board, depth - kPlanDepth);
+    planner =
+        std::make_unique<Planner>(board, depth - kPlanDepth, ~SideKey(0));
 }
 
 PartSplitter::~PartSplitter() = default;
 
-std::vector<KeyCube> PartSplitter::split(const KeyCube &part) const {
+std::vector<KeyCube> PartSplitter::split(const KeyCube &part, bool above,
+                                         double fraction) const {
+  if (!planner)
+    return {};
+  const auto size = [&](const Node &node) {
+    const auto [divided, parents] = planner->sizes(node);
+    return above ? parents : divided;
+  };
+  std::vector<Node> open{planner->select(planner->everything(), part)};
+  const double limit = fraction * size(open.front());
   std::vector<KeyCube> result;
-  if (planner)
-    for (const Node &half :
-         planner->halves(planner->select(planner->everything(), part)))
-      result.push_back(half.cube);
+  while (!open.empty()) {
+    const Node node = std::move(open.back());
+    open.pop_back();
+    const bool whole = node.cube.mask == part.mask;
+    auto halves = whole || size(node) > limit ? planner->halves(node)
+                                              : std::vector<Node>{};
+    if (halves.empty() && !whole)
+      result.push_back(node.cube);
+    for (Node &half : halves)
+      open.push_back(std::move(half));
+  }
   return result;
 }
 

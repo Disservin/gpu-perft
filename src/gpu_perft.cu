@@ -1131,7 +1131,7 @@ public:
   }
 
 private:
-  // Repeats parts that are too large in halves, which repeats only the plies
+  // Repeats parts that are too large in pieces, which repeats only the plies
   // above the division.
   NodeCount run_part(const std::vector<Board> &boards, const KeyCube &cube) {
     ws.select_part(cube, config.timing);
@@ -1145,11 +1145,13 @@ private:
     }
     if (!splitter)
       splitter = std::make_unique<PartSplitter>(boards.front(), depth);
-    if (const auto halves = splitter->split(cube);
-        !halves.empty()) {
+    // The upper table holds the positions before the move that is divided.
+    const double fitting = 0.9 * std::max(full.expanded, 0.02);
+    if (const auto pieces = splitter->split(cube, full.depth == 6, fitting);
+        !pieces.empty()) {
       NodeCount total = 0;
-      for (const KeyCube &half : halves)
-        add_nodes(total, run_part(boards, half));
+      for (const KeyCube &piece : pieces)
+        add_nodes(total, run_part(boards, piece));
       return total;
     }
     if (ws.progress)

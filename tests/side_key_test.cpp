@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
   parse_fen(kStartPosFen, start, error);
   const auto parts = plan_parts(start, 13);
   for (int i = 0; i < 20000; ++i) {
-    const SideKey key = random64() & ((SideKey(1) << kSideKeyBits) - 1);
+    const SideKey key = random64();
     int owners = 0;
     for (const KeyCube &part : parts)
       owners += part.contains(key);
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     }
     const int last = int(random() % line.size());
     // Up to 2^12 sets of pawns keep this fast.
-    SideKey mask = random64() & ((SideKey(1) << kSideKeyBits) - 1);
+    SideKey mask = random64();
     while (popcount(mask & kKeyPawns) > 12)
       mask &= ~(SideKey(1) << (24 + random() % 24));
     const SideKey value = side_key(line[last], true) & mask;

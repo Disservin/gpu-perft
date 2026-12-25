@@ -3,9 +3,10 @@
 // A coarse description of one side's pieces, used to divide deep searches.
 //
 // Bits 0-23 tell which squares of its first three ranks hold one of its pieces,
-// bits 24-47 where its pawns stand on the second to fourth rank. A move changes
-// few bits. So it is possible to say which keys can still turn into a given
-// one, which is what makes parts of a search cheap.
+// bits 24-47 where its pawns stand on the second to fourth rank, and bits 48-63
+// which squares of the fourth and fifth rank hold a piece. A move changes few
+// bits. So it is possible to say which keys can still turn into a given one,
+// which is what makes parts of a search cheap.
 
 #include <cstdint>
 
@@ -15,9 +16,20 @@ namespace gpu_perft {
 
 using SideKey = std::uint64_t;
 
-constexpr int kSideKeyBits = 48;
-constexpr SideKey kKeyPieces = 0xffffff, kKeyPawns = kKeyPieces << 24;
+constexpr int kSideKeyBits = 64;
+constexpr SideKey kKeyPawns = 0xffffffULL << 24, kKeyPieces = ~kKeyPawns;
+// The bits of pieces near their home and all pawns. Plans up to depth 16 use no
+// others.
+constexpr SideKey kNearKey = (SideKey(1) << 48) - 1;
 constexpr Bitboard kPawnRanks = kRank2 | kRank3 | kRank1 << 24;
+
+// The bits of pieces on the first five ranks and back.
+GPU_PERFT_HD_INLINE constexpr SideKey piece_key(Bitboard pieces) {
+  return (pieces & 0xffffff) | (pieces & 0xffff000000) << 24;
+}
+GPU_PERFT_HD_INLINE constexpr Bitboard piece_squares(SideKey key) {
+  return (key & 0xffffff) | (key >> 24 & 0xffff000000);
+}
 
 // The bits of pawns that may stand anywhere.
 GPU_PERFT_HD_INLINE constexpr SideKey pawn_key(Bitboard pawns) {
@@ -26,7 +38,7 @@ GPU_PERFT_HD_INLINE constexpr SideKey pawn_key(Bitboard pawns) {
 
 // `own` and `pawns` as seen by the side itself, with its home on low ranks.
 GPU_PERFT_HD_INLINE constexpr SideKey side_key(Bitboard own, Bitboard pawns) {
-  return (own & ~pawns & kKeyPieces) | pawn_key(own & pawns);
+  return piece_key(own & ~pawns) | pawn_key(own & pawns);
 }
 
 // The key of the side to move or of the waiting side. The side to move must be
@@ -84,7 +96,7 @@ GPU_PERFT_HD_INLINE SideKey after_move(const Position &p, SideKey key, Move m) {
   const Bitboard from = bit(m.from()), to = bit(m.to());
   if (p.a & ~(p.b | p.c) & from) // promotions leave the known ranks
     return key ^ pawn_key(from) ^ pawn_key(to);
-  return key ^ ((from | to) & kKeyPieces);
+  return key ^ piece_key(from | to);
 }
 
 // The part of the waiting side's key that belongs to attacked pieces.
@@ -247,8 +259,8 @@ private:
 
     GPU_PERFT_HD_INLINE State(const KeyTarget &target, SideKey key) {
       const SideKey wrong = (key ^ target.value) & kKeyPieces;
-      entering = wrong & target.value;
-      leaving = wrong & key;
+      entering = piece_squares(wrong & target.value);
+      leaving = piece_squares(wrong & key);
       enter = popcount(entering);
       leave = popcount(leaving);
       costs = target.pawn_costs(key);
@@ -287,7 +299,7 @@ private:
     if (!piece && !pawn)
       return false;
     const SideKey taken = attacked_key(p) & mask;
-    if (piece && (taken & now.leaving))
+    if (piece && (piece_squares(taken) & now.leaving))
       return true;
     if (pawn)
       for (SideKey men = taken & kKeyPawns; men; men &= men - 1)
@@ -308,7 +320,7 @@ private:
         now.leave && rest.fits(now.enter, now.leave - 1, now.costs);
     const bool both = now.enter && now.leave &&
                       rest.fits(now.enter - 1, now.leave - 1, now.costs);
-    const Bitboard known = mask & kKeyPieces;
+    const Bitboard known = piece_squares(mask);
     if (enters) {
       const Bitboard others = own & ~men & ~known;
       const Bitboard orth = sets.straights & others;

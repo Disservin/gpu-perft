@@ -229,9 +229,11 @@ avoid this by giving each position with four plies left to one part, chosen by t
 position itself. Equal positions there always meet, so the expensive levels below
 repeat little. The cheaper levels above are repeated by several parts.
 
-The choice uses a 48-bit [key](../src/side_key.hpp) of the side that has just
-moved: its pieces on the first three ranks and its pawns on the second to fourth. A
-part is a set of keys that agree in up to 28 bits. One move changes few bits, so the
+The choice uses a 64-bit [key](../src/side_key.hpp) of the side that has just
+moved: its pieces on the first five ranks and its pawns on the second to fourth. A
+part is a set of keys that agree in some of the bits. Plans up to depth 16 leave out
+the fourth and fifth rank for pieces and use at most 28 bits, so that finished parts
+stay valid. One move changes few bits, so the
 GPU can tell which earlier positions may still lead to a part and drop all others.
 It compares the key with that of the part. Each move puts at most one piece on a new
 square and takes one from an old square, and captures only take, so counting the wrong
@@ -248,7 +250,8 @@ These tests may keep useless positions but must never drop a useful one, which
 The number of positions is close to the product of both, which predicts the size of
 a part. It splits parts until they should fit into 24 GB or have 28 bits. By this
 estimate, parts that stay too large hold 0.7% of the positions at startpos depth 15
-and 23% at depth 16. At depth 17 it is 39% in 571,547 parts. One side can reach
+and 23% at depth 16. At depth 17 it is 1.1% in 969,472 parts, but would be 39% with
+the limits of the lower depths. One side can reach
 11.4 million boards in seven moves, so the last move is sampled there. The sample
 follows a hash of the child. Sampling parents instead counted many children several
 times, which made the depth 17 estimate 3.5 times too large. The plan does not depend on the device, so machines can share it. Its fingerprint is saved in checkpoints.
@@ -260,9 +263,9 @@ needs its positions, so lower tables that have not been started take the memory 
 its slots and whatever it did not use. From six plies left, finished positions first
 move to the start of the memory, so that the rest is in one piece. The next table can
 then use what all higher ones have left behind. If one of the two overflows, the part is
-[divided](../src/parts.cpp) by another bit of the key and the counts of both halves
-are added. This does not change the plan. Parts with 28 bits or a single key cannot
-be divided like that. They are searched in ranges of the hash of the side that has
+[divided](../src/parts.cpp) by more bits of the key, also those that its plan left
+out, and the counts of all pieces are added. This does not change the plan. Parts
+with a single key cannot be divided like that. They are searched in ranges of the hash of the side that has
 just moved, at the level that overflowed. With four plies left only the levels above
 are repeated. Separate tables remain for ranges that are still too large.
 
@@ -270,6 +273,12 @@ are repeated. Separate tables remain for ranges that are still too large.
 | --- | ---: | ---: |
 | Part 5, divided by key | 215 s | 74 s |
 | Part 7, two hash ranges | over 16 min | under 85 s |
+
+Dividing by the fourth and fifth rank took one of the largest parts of depth 16
+(29416) from 516 to 304 s. It had no other bits left, and ranges of the hash search
+positions with four plies left again. Dividing such parts by the key of the other
+side as well was measured and rejected. That side has two moves left at the level
+that overflows, so its key drops few positions there.
 
 From depth 16 two more tables merge positions with eight and nine plies left.
 Otherwise many batches expand the same ones, and the table below fills up with
