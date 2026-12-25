@@ -163,10 +163,12 @@ bool wants_tables(int depth, const GpuConfig &config, bool split, bool queue) {
 
 // Upper levels hold far fewer positions than the last one. Merging them
 // completely removes repeated work from every level below.
-constexpr int kMaxTables = 7;
-// Below this depth, merging 8 and 9 plies before the end within batches is
-// enough.
-constexpr int kAllTablesDepth = 16;
+constexpr int kMaxTables = 8;
+// Planned searches merge up to 7 plies before the end, from depth 16 up to 9
+// and from depth 17 up to 10. Above that, merging within batches is enough.
+int planned_levels(int depth) {
+  return depth >= 17 ? 8 : depth == 16 ? 7 : std::clamp(depth - 8, 2, 5);
+}
 int wanted_levels(int depth, bool queue) {
   return queue ? std::clamp(depth - 8, 1, 4) : 1;
 }
@@ -478,7 +480,7 @@ struct Workspace {
       throw std::runtime_error("insufficient GPU memory for a planned search");
     keys.allocate(size_t(kFilters) * kKeyWords);
     key_index.allocate(KeyIndex::size);
-    levels = depth >= kAllTablesDepth ? kMaxTables : std::clamp(depth - 8, 2, 5);
+    levels = planned_levels(depth);
     // Leave memory for other applications. Windows swaps when it runs out.
     const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
     // Ordering the last table takes one more word for each position. It never
@@ -489,9 +491,10 @@ struct Workspace {
   }
 
   // Divides the arena. The search finishes the tables from the top down. While
-  // it does, at most four of them are in use:
+  // it does, at most five of them are in use:
   //
   //   | 6 plies left | 5 plies left | 4 plies left |
+  //   |              | 10 | 9 | 8 | 7 plies left  |
   //   |              | 9 | 8 |    7 plies left     |
   //   |        3 plies left         | 4 plies left |
   //
@@ -503,20 +506,26 @@ struct Workspace {
     if (overlap) {
       constexpr double four = 0.63;
       const double six = levels > 3 ? 0.5 : 0;
-      const bool all = levels == kMaxTables;
-      const double eight = all ? six + 0.11 : six;
-      const double seven = all ? eight + 0.09 : six;
+      // Startpos has at most 96 million positions with 10 plies left at depth
+      // 17. They fit into this share of 24 GB.
+      const double nine = levels > 7 ? six + 0.22 : six;
+      const double eight = levels > 7   ? nine + 0.1
+                           : levels > 6 ? six + 0.11
+                                        : six;
+      const double seven =
+          levels > 7 ? eight + 0.06 : levels > 6 ? eight + 0.09 : six;
       place(3, 0, six);
       place(2, levels > 3 ? 0.4 : 0, four);
       place(1, four, 1);
-      place(6, six, eight);
+      place(7, six, nine);
+      place(6, nine, eight);
       place(5, eight, seven);
       place(4, seven, 1);
       place(0, 0, levels > 2 ? four : 0.6);
       return;
     }
     constexpr double shares[kMaxTables] = {0.23, 0.35, 0.32, 0.07, 0.03,
-                                             0.03, 0.02};
+                                             0.03, 0.02, 0.02};
     const double sum = std::accumulate(shares, shares + levels, 0.0);
     double first = 0;
     for (int i = 0; i < levels; ++i) {
@@ -555,6 +564,11 @@ struct Workspace {
       return used + size_t(double(end - used) * x) / 64 * 64;
     };
     switch (level + 3) {
+    case 10:
+      place_bytes(6, used, between(0.5));
+      place_bytes(5, between(0.5), between(0.7));
+      place_bytes(4, between(0.7), end);
+      break;
     case 9:
       place_bytes(5, used, between(0.3));
       place_bytes(4, between(0.3), end);

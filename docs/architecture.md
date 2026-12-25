@@ -279,6 +279,15 @@ parts with few key bits, which need many positions of the upper levels.
 
 These times include about 5 s of startup and planning, which a long run needs once.
 
+Depth 17 adds one more table for positions with ten plies left. Without it, the table
+with nine plies left overflowed in large parts and passed the same positions on many
+times. These times include about 25 s of planning.
+
+| Startpos D17 on an RTX 4090 | Seven tables | Eight tables |
+| --- | ---: | ---: |
+| Part 1, searched in two halves | 203 s | 94 s |
+| Positions with seven plies left, each half | 9.7 billion | 1.4 billion |
+
 Key bits also put parents of equal children into different parts, so
 [merging queued moves](#merging-queued-moves) saves less in deep searches. With 17
 or more bits at depth 16 it leaves about 90% of the moves and costs more than it
