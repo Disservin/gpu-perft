@@ -62,6 +62,29 @@ The same as speeds, where *(est.)* again marks estimates:
   GPUs divide the work perfectly. Those for four GPUs at depths 8 and 9 are the least
   certain, since startup dominates them.
 
+### Depth 14
+
+The start position has been searched completely at depth 14, in 2,643 parts:
+
+| GPUs | Nodes | Time | Speed |
+| --- | ---: | ---: | ---: |
+| A couple of GH200s | 61,885,021,521,585,529,237 | 6,611 s (1 h 50 min) | 9,360 tnps |
+
+The count matches the known total. The exact number of GPUs was not recorded, so there
+is no speed per GPU.
+
+### Depth 15
+
+The start position has been searched completely at depth 15, in 20,283 parts:
+
+| GPUs | Nodes | Time | Speed | Per GPU |
+| --- | ---: | ---: | ---: | ---: |
+| 2× A100 PCIe 40 GB | 2,015,099,950,053,364,471,960 | 218,498 s (60 h 42 min) | 9,220 tnps | 4,610 tnps |
+
+The count matches the known total. The search was interrupted and continued from its
+checkpoint, and the time includes the 80,243 s before that. At the end one GPU was idle
+while the other finished the last part, which took over 26 minutes.
+
 ### Depth 16
 
 The start position has been searched completely at depth 16, in 119,019 parts:
@@ -223,9 +246,9 @@ or belongs to another search is refused.
 From depth 12 the parts are [planned](docs/architecture.md#planned-parts) so that
 they repeat little work. Startpos has 249 parts at depth 13, 2,643 at depth 14 and
 20,283 at depth 15, mostly of a few seconds each. Depth 15 should take roughly 40
-hours on an RTX 4090. This is extrapolated from a few parts, and neither depth 14
-nor 15 has been run completely. Searches without a checkpoint are planned from
-depth 12 as well, or from depth 8 with `--plan`.
+hours on an RTX 4090. This is extrapolated from a few parts. It took 61 hours on
+[two A100s](#depth-15). Searches without a checkpoint are planned from depth 12 as
+well, or from depth 8 with `--plan`.
 
 `--checkpoint-parts <n>` divides by position hash into n parts instead, which
 repeats much more in deep searches. It also continues files of depth 12 and up
