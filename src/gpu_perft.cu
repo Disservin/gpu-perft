@@ -342,13 +342,12 @@ struct Workspace {
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
-  // Which side keys are still useful for a planned part, by plies left.
+  // Which side keys are still useful for a planned part.
   bool planned = false;
-  static constexpr int kFilters = 9;
-  static constexpr unsigned kKeyWords = 1u << (kMaxCubeBits - 5);
-  Buffer<unsigned> keys;
-  Buffer<unsigned> key_index;
-  SideKey part = 0; // the bits that define the parts
+  static constexpr int kFilters = kMaxPawnMoves + kMaxCaptures + 1;
+  Buffer<PawnCosts> pawn_costs;
+  Buffer<unsigned> pawn_index;
+  KeyCube part;
   double selection_ms = 0;
   Buffer<char> arena;
   // Tables of planned parts take over the memory of levels that are finished.
@@ -359,7 +358,7 @@ struct Workspace {
   HashRange keep_four, keep_six;
   // Key bits separate positions with equal children, so merging queued moves
   // costs more than it saves for parts with at least this many of them.
-  int unmerged_bits = kMaxCubeBits + 1;
+  int unmerged_bits = kSideKeyBits + 1;
   bool timing;
 
   Progress *progress = nullptr; // shared by all workers, null if disabled
@@ -431,7 +430,7 @@ struct Workspace {
 
   // Prints how many positions each table passed on.
   void describe(std::ostream &out) {
-    out << "  " << std::popcount(part) << " key bits, selected in "
+    out << "  " << std::popcount(part.mask) << " key bits, selected in "
         << selection_ms << " ms\n";
     for (int i = levels; i-- > 0;)
       out << "  " << i + 3
@@ -443,18 +442,17 @@ struct Workspace {
   // Limits the next search to one part of a plan.
   void select_part(const KeyCube &cube, bool timing) {
     const auto begin = std::chrono::steady_clock::now();
-    part = cube.mask;
-    std::vector<unsigned> index(KeyIndex::size);
-    KeyIndex::fill(part, index.data());
-    upload(key_index.data, index.data(), index.size(), "write key index");
-    const unsigned value = KeyIndex::get(index.data(), cube.value);
-    const unsigned word = 1u << (value & 31);
-    clear(keys.data, kKeyWords, "clear part");
-    upload(keys.data + (value >> 5), &word, 1, "select part");
-    const unsigned count = 1u << std::popcount(part);
+    part = cube;
+    std::vector<unsigned> index(PawnIndex::size);
+    PawnIndex::fill(part.mask, index.data());
+    upload(pawn_index.data, index.data(), index.size(), "write pawn index");
+    const unsigned count = 1u << std::popcount(part.mask & kKeyPawns);
+    std::vector<PawnCosts> none(count, kNoWay);
+    none[PawnIndex::get(index.data(), part.value)] = 0;
+    upload(pawn_costs.data, none.data(), count, "select part");
     for (int i = 1; i < kFilters; ++i)
-      select_predecessors<<<blocks_for((count + 31) / 32), kSimpleBlock>>>(
-          filter(kPlanDepth + i), keys.data + size_t(i) * kKeyWords, count);
+      fill_pawn_costs<<<blocks_for(count), kSimpleBlock>>>(
+          part.mask, pawn_index.data, pawn_costs.data, count);
     check_launch("select earlier positions");
     if (timing) {
       check_cuda(cudaDeviceSynchronize(), "select earlier positions");
@@ -469,17 +467,15 @@ struct Workspace {
     const int i = depth - kPlanDepth;
     if (!planned || i < 0 || i >= kFilters)
       return {};
-    const unsigned *const own = keys.data + size_t(i) * kKeyWords;
-    return {own, i > 0 ? own - kKeyWords : nullptr, key_index.data, part,
-            i % 2 == 0};
+    return {{part.mask, part.value, pawn_costs.data, pawn_index.data}, i};
   }
 
   // All parts use the same memory.
   void reserve_tables(int depth) {
     if (!queue)
       throw std::runtime_error("insufficient GPU memory for a planned search");
-    keys.allocate(size_t(kFilters) * kKeyWords);
-    key_index.allocate(KeyIndex::size);
+    pawn_costs.allocate(size_t(1) << popcount(kKeyPawns));
+    pawn_index.allocate(PawnIndex::size);
     levels = planned_levels(depth);
     // Leave memory for other applications. Windows swaps when it runs out.
     const size_t bytes = size_t(0.9 * free_memory()) / share.per_device;
@@ -867,7 +863,7 @@ private:
     const SharedTable *above = table_at(depth + 1);
     // Partitions of the level above leave few equal moves to merge.
     bool merge = ws.queue && !(above && above->partitioned);
-    const int bits = std::popcount(ws.part);
+    const int bits = std::popcount(ws.part.mask);
     if (ws.planned && bits >= ws.unmerged_bits)
       merge = false;
     const unsigned *order = nullptr;

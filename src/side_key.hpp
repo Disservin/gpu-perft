@@ -48,42 +48,19 @@ struct KeyCube {
   }
 };
 
-// The following functions pass every key that may follow another one to
-// `visit`, until it returns true. Only bits in `mask` count, others may be
-// wrong. They must not leave out a possible key, or positions get lost.
-// Impossible ones only cost time.
-
-// After a move of the side itself, if only the bits in `mask` are known.
+// Passes every key that may follow a pawn move of the side itself to `visit`,
+// until it returns true. Only the bits in `mask` are known. This must not leave
+// out a possible key, or positions get lost. Impossible ones only cost time.
 template <class Visit>
-GPU_PERFT_HD_INLINE bool any_key_after_move(SideKey key, SideKey mask,
+GPU_PERFT_HD_INLINE bool any_key_after_pawn(SideKey key, SideKey mask,
                                             Visit &&visit) {
-  key &= mask;
-  // Moves that change nothing known
-  if (visit(key))
-    return true;
-  // Pieces that enter a known square, leave one, or both
-  const SideKey enter = ~key & mask & kKeyPieces;
-  for (SideKey to = enter; to; to &= to - 1)
-    if (visit(key | (to & -to)))
-      return true;
-  for (SideKey from = key & kKeyPieces; from; from &= from - 1) {
-    const SideKey left = key ^ (from & -from);
-    if (visit(left))
-      return true;
-    for (SideKey to = enter; to; to &= to - 1)
-      if (visit(left | (to & -to)))
-        return true;
-  }
   const auto change = [&](SideKey from, SideKey to) {
     from &= mask;
     to &= mask;
     return (from | to) && (key & from) == from && !(key & to) &&
            visit(key ^ from ^ to);
   };
-  // Castling
-  if (change(0x90, 0x60) || change(0x11, 0x0c))
-    return true;
-  // Pawns: two steps, one step or a capture, then away from the fourth rank
+  // Two steps, one step or a capture, then away from the fourth rank
   for (int file = 0; file < 8; ++file) {
     const Bitboard home = bit(8 + file);
     if (change(pawn_key(home), pawn_key(home << 16)) ||
@@ -95,82 +72,6 @@ GPU_PERFT_HD_INLINE bool any_key_after_move(SideKey key, SideKey mask,
           change(pawn_key(from), pawn_key(north_west_one(from))))
         return true;
   }
-  return false;
-}
-
-// After a move of the side itself in a certain position. Ignores pins and
-// checks.
-template <class Visit>
-GPU_PERFT_HD_INLINE bool any_key_after_move(const Position &p, SideKey mask,
-                                            Visit &&visit) {
-  const PieceSets sets(p);
-  const SideKey key = side_key(p, false);
-  if (visit(key))
-    return true;
-  const Bitboard own = p.white, empty = ~sets.all, them = sets.all & ~own;
-  const Bitboard pawns = sets.pawns & own;
-  const Bitboard squares = mask & kKeyPieces;
-  // Pieces on known squares one by one
-  const Bitboard known = own & ~pawns & squares;
-  for (Bitboard rest = known; rest;) {
-    const int square = pop_first(rest);
-    const Bitboard from = bit(square);
-    Bitboard to = 0;
-    if (from & sets.knights)
-      to = knight_attacks_from(square);
-    else if (from & sets.kings)
-      to = king_attacks(from);
-    else {
-      const Axes lines = line_attacks(square, sets.all);
-      to = ((from & sets.straights) ? lines.orth() : 0) |
-           ((from & sets.diagonals) ? lines.diag() : 0);
-    }
-    to &= ~own;
-    const SideKey left = key ^ from;
-    if ((to & ~squares) && visit(left))
-      return true;
-    for (to &= squares; to; to &= to - 1)
-      if (visit(left | (to & -to)))
-        return true;
-  }
-  // Other pieces that enter a known square
-  const Bitboard others = own & ~known;
-  const Bitboard orth = sets.straights & others, diag = sets.diagonals & others;
-  const Bitboard attacks = Rays(empty).attacks({orth, orth, diag, diag}).any() |
-                           knight_attacks(sets.knights & others) |
-                           king_attacks(sets.kings & others);
-  for (Bitboard to = attacks & ~own & squares; to; to &= to - 1)
-    if (visit(key | (to & -to)))
-      return true;
-  if (((p.rights() & CastleWhiteKing) && visit(key ^ 0xf0)) ||
-      ((p.rights() & CastleWhiteQueen) && visit(key ^ 0x1d)))
-    return true;
-  // Pawns
-  const auto advance = [&](Bitboard to, int shift) {
-    for (; to; to &= to - 1) {
-      const Bitboard square = to & -to;
-      const SideKey changed = pawn_key(square >> shift) | pawn_key(square);
-      if ((changed & mask) && visit(key ^ changed))
-        return true;
-    }
-    return false;
-  };
-  const Bitboard low = pawns & kPawnRanks;
-  const Bitboard one = (low << 8) & empty;
-  return advance(one, 8) || advance(((one & kRank3) << 8) & empty, 16) ||
-         advance(north_east_one(low) & them, 9) ||
-         advance(north_west_one(low) & them, 7);
-}
-
-// After a capture of one of the pieces in `taken`, or of none.
-template <class Visit>
-GPU_PERFT_HD_INLINE bool any_key_after_reply(SideKey key, SideKey taken,
-                                             Visit &&visit) {
-  if (visit(key))
-    return true;
-  for (; taken; taken &= taken - 1)
-    if (visit(key ^ (taken & -taken)))
-      return true;
   return false;
 }
 
@@ -190,16 +91,16 @@ GPU_PERFT_HD_INLINE SideKey attacked_key(const Position &p) {
                   flip_ranks(sets.pawns));
 }
 
-// Numbers the values of the bits in a mask, like the pext instruction.
-struct KeyIndex {
-  static constexpr int bytes = kSideKeyBits / 8;
+// Numbers the pawns of a key by those in a mask, like the pext instruction.
+struct PawnIndex {
+  static constexpr int bytes = 3;
   static constexpr int size = bytes * 256;
 
   // Fills `table`, which has `size` entries.
   static void fill(SideKey mask, unsigned *table) {
     int below = 0;
     for (int i = 0; i < bytes; ++i) {
-      const unsigned wanted = unsigned(mask >> (8 * i)) & 255;
+      const unsigned wanted = unsigned(mask >> (24 + 8 * i)) & 255;
       for (unsigned value = 0; value < 256; ++value) {
         unsigned index = 0;
         int bits = below;
@@ -208,22 +109,230 @@ struct KeyIndex {
             index |= (value >> b & 1) << bits++;
         table[256 * i + value] = index;
       }
-      below += __builtin_popcount(wanted);
+      below += popcount(wanted);
     }
   }
   GPU_PERFT_HD_INLINE static unsigned get(const unsigned *table, SideKey key) {
-    unsigned index = 0;
-    for (int i = 0; i < bytes; ++i)
-      index |= table[256 * i + (unsigned(key >> (8 * i)) & 255)];
-    return index;
+    const unsigned pawns = unsigned(key >> 24);
+    return table[pawns & 255] | table[256 + (pawns >> 8 & 255)] |
+           table[512 + (pawns >> 16 & 255)];
   }
-  // The key with this index and no bits outside the mask.
+  // The pawns with this index and no bits outside the mask.
   GPU_PERFT_HD_INLINE static SideKey key(SideKey mask, unsigned index) {
     SideKey key = 0;
-    for (; mask; mask &= mask - 1, index >>= 1)
+    for (mask &= kKeyPawns; mask; mask &= mask - 1, index >>= 1)
       if (index & 1)
         key |= mask & -mask;
     return key;
+  }
+};
+
+// The fewest moves that turn the known pawns into those of a part, for up to
+// zero to four of them captured on the way. Each number takes three bits.
+using PawnCosts = std::uint16_t;
+constexpr int kMaxCaptures = 4, kMaxPawnMoves = 4;
+constexpr PawnCosts kNoWay = 077777;
+
+// Improves the costs of one set of pawns with those of sets one step closer.
+// `cost` returns the current costs of a set. Repeating this for all sets once
+// per move and capture finds every way.
+template <class Cost>
+GPU_PERFT_HD_INLINE PawnCosts improve_pawn_costs(SideKey pawns, SideKey mask,
+                                                 Cost &&cost) {
+  unsigned best[kMaxCaptures + 1];
+  const auto at = [](PawnCosts costs, int captures) {
+    return unsigned(costs) >> (3 * captures) & 7;
+  };
+  const PawnCosts now = cost(pawns);
+  for (int c = 0; c <= kMaxCaptures; ++c)
+    best[c] = at(now, c);
+  for (SideKey rest = pawns; rest; rest &= rest - 1) {
+    const PawnCosts after = cost(pawns ^ (rest & -rest));
+    for (int c = 1; c <= kMaxCaptures; ++c)
+      best[c] = at(after, c - 1) < best[c] ? at(after, c - 1) : best[c];
+  }
+  any_key_after_pawn(pawns, mask & kKeyPawns, [&](SideKey next) {
+    const PawnCosts after = cost(next);
+    for (int c = 0; c <= kMaxCaptures; ++c)
+      if (at(after, c) < kMaxPawnMoves && at(after, c) + 1 < best[c])
+        best[c] = at(after, c) + 1;
+    return false;
+  });
+  unsigned result = 0;
+  for (int c = 0; c <= kMaxCaptures; ++c)
+    result |= best[c] << (3 * c);
+  return PawnCosts(result);
+}
+
+// Tells which positions can still lead to the key of a part. May accept too
+// many, but never drops a possible one.
+//
+// Every move puts at most one piece on a new square and takes one from an old
+// square. Captures only take. So the pieces need no table. The pawns do, since
+// they cannot reach every square.
+struct KeyTarget {
+  SideKey mask = 0, value = 0;
+  const PawnCosts *pawns = nullptr;
+  const unsigned *index = nullptr; // see PawnIndex
+
+  // Whether `plies` plies are enough. The side of the key makes the last one.
+  // Looks at the next ply in detail, but ignores pins and checks.
+  GPU_PERFT_HD_INLINE bool useful(const Position &p, int plies) const {
+    const bool waiting = plies % 2 == 0;
+    const SideKey key = side_key(p, waiting) & mask;
+    const State now(*this, key);
+    const Budget all{(plies + 1) / 2, plies / 2};
+    if (may_castle(key, now.costs, p.rights() >> (waiting ? 2 : 0), all))
+      return true;
+    if (!all.fits(now.enter, now.leave, now.costs))
+      return false;
+    if (!plies)
+      return true;
+    const Budget rest{all.moves - !waiting, all.captures - waiting};
+    if (rest.fits(now.enter, now.leave, now.costs))
+      return true;
+    // The next ply has to bring the key closer.
+    return waiting ? capture_helps(p, key, now, rest)
+                   : move_helps(p, key, now, rest);
+  }
+
+private:
+  // Moves and captures that are left
+  struct Budget {
+    int moves, captures;
+
+    // Whether so many pieces can enter and leave besides the pawn moves, of
+    // which `made` are already paid for.
+    GPU_PERFT_HD_INLINE bool fits(int enter, int leave, unsigned costs,
+                                  int made = 0) const {
+      for (int c = 0; c <= captures; ++c, costs >>= 3) {
+        const int steps = int(costs & 7);
+        const int left = moves - (steps > made ? steps - made : 0);
+        if (left >= enter && left + captures - c >= leave)
+          return true;
+      }
+      return false;
+    }
+  };
+
+  // What is wrong with a key
+  struct State {
+    Bitboard entering, leaving; // squares
+    int enter, leave;
+    unsigned costs;
+
+    GPU_PERFT_HD_INLINE State(const KeyTarget &target, SideKey key) {
+      const SideKey wrong = (key ^ target.value) & kKeyPieces;
+      entering = wrong & target.value;
+      leaving = wrong & key;
+      enter = popcount(entering);
+      leave = popcount(leaving);
+      costs = target.pawn_costs(key);
+    }
+  };
+
+  GPU_PERFT_HD_INLINE unsigned pawn_costs(SideKey key) const {
+    return pawns[PawnIndex::get(index, key & mask)];
+  }
+
+  // Castling moves two pieces at once.
+  GPU_PERFT_HD_INLINE bool may_castle(SideKey key, unsigned costs,
+                                      unsigned rights, Budget budget) const {
+    if (!budget.moves || !(rights & 3))
+      return false;
+    --budget.moves;
+    const auto fits = [&](SideKey from, SideKey to) {
+      const SideKey wrong =
+          (((key & ~from) | (to & mask)) ^ value) & kKeyPieces;
+      return ((from | to) & mask) &&
+             budget.fits(popcount(wrong & value), popcount(wrong & ~value),
+                         costs);
+    };
+    return ((rights & CastleWhiteKing) && fits(0x90, 0x60)) ||
+           ((rights & CastleWhiteQueen) && fits(0x11, 0x0c));
+  }
+
+  GPU_PERFT_HD_INLINE bool capture_helps(const Position &p, SideKey key,
+                                         const State &now,
+                                         const Budget &rest) const {
+    const bool piece =
+        now.leave && rest.fits(now.enter, now.leave - 1, now.costs);
+    // Costs if the best pawn is captured
+    const bool pawn =
+        rest.fits(now.enter, now.leave, now.costs >> 3 | 7 << 3 * kMaxCaptures);
+    if (!piece && !pawn)
+      return false;
+    const SideKey taken = attacked_key(p) & mask;
+    if (piece && (taken & now.leaving))
+      return true;
+    if (pawn)
+      for (SideKey men = taken & kKeyPawns; men; men &= men - 1)
+        if (rest.fits(now.enter, now.leave, pawn_costs(key ^ (men & -men))))
+          return true;
+    return false;
+  }
+
+  GPU_PERFT_HD_INLINE bool move_helps(const Position &p, SideKey key,
+                                      const State &now,
+                                      const Budget &rest) const {
+    const PieceSets sets(p);
+    const Bitboard own = p.white, men = sets.pawns & own;
+    // Piece moves that would be enough
+    const bool enters =
+        now.enter && rest.fits(now.enter - 1, now.leave, now.costs);
+    const bool leaves =
+        now.leave && rest.fits(now.enter, now.leave - 1, now.costs);
+    const bool both = now.enter && now.leave &&
+                      rest.fits(now.enter - 1, now.leave - 1, now.costs);
+    const Bitboard known = mask & kKeyPieces;
+    if (enters) {
+      const Bitboard others = own & ~men & ~known;
+      const Bitboard orth = sets.straights & others;
+      const Bitboard diag = sets.diagonals & others;
+      if ((Rays(~sets.all).attacks({orth, orth, diag, diag}).any() |
+           knight_attacks(sets.knights & others) |
+           king_attacks(sets.kings & others)) &
+          now.entering)
+        return true;
+    }
+    const Bitboard wanted =
+        ~own & ((leaves ? ~known : 0) | (both ? now.entering : 0));
+    if (wanted)
+      for (Bitboard from = now.leaving; from;) {
+        const int square = pop_first(from);
+        const Bitboard piece = bit(square);
+        Bitboard to = 0;
+        if (piece & sets.knights)
+          to = knight_attacks_from(square);
+        else if (piece & sets.kings)
+          to = king_attacks(piece);
+        else {
+          const Axes lines = line_attacks(square, sets.all);
+          to = ((piece & sets.straights) ? lines.orth() : 0) |
+               ((piece & sets.diagonals) ? lines.diag() : 0);
+        }
+        if (to & wanted)
+          return true;
+      }
+    // Pawns, if one step could be enough
+    if (!rest.fits(now.enter, now.leave, now.costs, 1))
+      return false;
+    const Bitboard empty = ~sets.all, them = sets.all & ~own;
+    const auto advance = [&](Bitboard to, int shift) {
+      for (; to; to &= to - 1) {
+        const Bitboard square = to & -to;
+        const SideKey changed = pawn_key(square >> shift) | pawn_key(square);
+        if ((changed & mask) &&
+            rest.fits(now.enter, now.leave, pawn_costs(key ^ (changed & mask))))
+          return true;
+      }
+      return false;
+    };
+    const Bitboard low = men & kPawnRanks;
+    const Bitboard one = (low << 8) & empty;
+    return advance(one, 8) || advance(((one & kRank3) << 8) & empty, 16) ||
+           advance(north_east_one(low) & them, 9) ||
+           advance(north_west_one(low) & them, 7);
   }
 };
 

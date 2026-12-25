@@ -1,5 +1,5 @@
-// Checks on random games that no legal move changes a side key in a way that
-// pruning does not expect. Such a move would lose positions.
+// Checks on random games that pruning never drops a position that leads to a
+// part. That would lose paths.
 #include <cstdlib>
 #include <iostream>
 #include <random>
@@ -21,47 +21,6 @@ int main(int argc, char **argv) {
       "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
       "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
   };
-  long checked = 0;
-  for (int game = 0; game < games; ++game) {
-    Board board;
-    std::string error;
-    if (!parse_fen(fens[game % 4], board, error))
-      return 2;
-    for (int ply = 0; ply < 120; ++ply) {
-      Position p = Position::pack(board, 0);
-      if (board.side_to_move == Black)
-        p = p.reverse();
-      const Board view = p.unpack();
-      Move moves[kMaxMoves];
-      const int n = generate_legal_moves(view, moves);
-      if (!n)
-        break;
-      const SideKey mover = side_key(p, false), other = side_key(p, true);
-      for (int i = 0; i < n; ++i, ++checked) {
-        const Position child = p.child(moves[i]);
-        // Parts know only some bits of the key.
-        const SideKey all = (SideKey(1) << kSideKeyBits) - 1;
-        const SideKey mask = i % 4 ? random64() & random64() & all : all;
-        const auto is = [mask](SideKey wanted) {
-          return
-              [mask, wanted](SideKey key) { return !((key ^ wanted) & mask); };
-        };
-        const auto moved = is(side_key(child, true));
-        const auto replied = is(side_key(child, false));
-        const SideKey known = other & mask;
-        if (!any_key_after_move(p, mask, moved) ||
-            !any_key_after_move(mover, mask, moved) ||
-            !any_key_after_reply(other, attacked_key(p) & mask, replied) ||
-            !any_key_after_reply(known, known, replied)) {
-          std::cerr << "unexpected key after " << move_to_uci(moves[i])
-                    << " in game " << game << " ply " << ply << "\n";
-          return 1;
-        }
-      }
-      board = p.child(moves[random() % n]).unpack();
-    }
-  }
-
   // Every key belongs to exactly one part.
   Board start;
   std::string error;
@@ -77,22 +36,77 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
-  // Indices are unique and can be turned back into keys.
+  // Indices are unique and can be turned back into pawns.
   for (int i = 0; i < 100; ++i) {
-    SideKey mask = 0;
-    for (int bits = 0; bits < 12; ++bits)
-      mask |= SideKey(1) << random() % kSideKeyBits;
-    std::vector<unsigned> table(KeyIndex::size);
-    KeyIndex::fill(mask, table.data());
+    const SideKey mask = random64() & random64() & kKeyPawns;
+    std::vector<unsigned> table(PawnIndex::size);
+    PawnIndex::fill(mask, table.data());
     for (unsigned index = 0; index >> __builtin_popcountll(mask) == 0;
          ++index) {
-      const SideKey key = KeyIndex::key(mask, index);
+      const SideKey key = PawnIndex::key(mask, index);
       if (key & ~mask ||
-          KeyIndex::get(table.data(), key | (random64() & ~mask)) != index) {
+          PawnIndex::get(table.data(), key | (random64() & ~mask)) != index) {
         std::cerr << "wrong index\n";
         return 1;
       }
     }
   }
-  std::cout << checked << " moves, " << parts.size() << " parts\n";
+  // Every position of a game can still reach the later ones.
+  long pairs = 0, dropped = 0;
+  for (int game = 0; game < games; ++game) {
+    Board board;
+    if (!parse_fen(fens[game % 4], board, error))
+      return 2;
+    std::vector<Position> line;
+    for (int ply = 0; ply < 60; ++ply) {
+      Position p = Position::pack(board, 0);
+      if (board.side_to_move == Black)
+        p = p.reverse();
+      line.push_back(p);
+      Move moves[kMaxMoves];
+      const int n = generate_legal_moves(p.unpack(), moves);
+      if (!n)
+        break;
+      board = p.child(moves[random() % n]).unpack();
+    }
+    const int last = int(random() % line.size());
+    // Up to 2^12 sets of pawns keep this fast.
+    SideKey mask = random64() & ((SideKey(1) << kSideKeyBits) - 1);
+    while (popcount(mask & kKeyPawns) > 12)
+      mask &= ~(SideKey(1) << (24 + random() % 24));
+    const SideKey value = side_key(line[last], true) & mask;
+    std::vector<unsigned> index(PawnIndex::size);
+    PawnIndex::fill(mask, index.data());
+    std::vector<PawnCosts> costs(1u << popcount(mask & kKeyPawns), kNoWay);
+    costs[PawnIndex::get(index.data(), value)] = 0;
+    for (int i = 0; i < kMaxPawnMoves + kMaxCaptures; ++i) {
+      auto next = costs;
+      for (unsigned j = 0; j < costs.size(); ++j)
+        next[j] = improve_pawn_costs(
+            PawnIndex::key(mask, j), mask, [&](SideKey pawns) {
+              return costs[PawnIndex::get(index.data(), pawns)];
+            });
+      costs = next;
+    }
+    const KeyTarget target{mask, value, costs.data(), index.data()};
+    for (int plies = 0; plies <= kMaxPawnMoves + kMaxCaptures; ++plies) {
+      if (plies <= last) {
+        ++pairs;
+        if (!target.useful(line[last - plies], plies)) {
+          std::cerr << "lost a position " << plies << " plies earlier in game "
+                    << game << "\n";
+          return 1;
+        }
+      }
+      // Useful pruning drops most other keys.
+      dropped += !target.useful(line[random() % line.size()], plies);
+    }
+  }
+  // Other positions of the game rarely fit, most of all with few plies left.
+  if (dropped < 4 * games) {
+    std::cerr << "pruning keeps nearly everything\n";
+    return 1;
+  }
+  std::cout << parts.size() << " parts, " << pairs << " earlier positions, "
+            << dropped << " others dropped\n";
 }

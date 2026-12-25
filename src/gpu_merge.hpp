@@ -42,52 +42,26 @@ __device__ __forceinline__ unsigned table_slot(Total hash, unsigned mask) {
 
 // Pruning for one part of a planned search
 
-// Drops positions that cannot reach the part any more. `keys` has one bit for
-// every value of the key bits in `mask` and is null if all positions are kept.
+// Drops positions that cannot reach the part any more.
 struct KeyFilter {
-  const unsigned *keys = nullptr;
-  // The keys still useful after the next ply, null at the division.
-  const unsigned *next = nullptr;
-  const unsigned *index = nullptr; // see KeyIndex
-  SideKey mask = 0;
-  bool waiting = false; // which side the key describes
+  KeyTarget target;
+  int plies = -1; // until the division, negative if all positions are kept
 
   __device__ __forceinline__ bool contains(const Position &p) const {
-    if (!keys)
-      return true;
-    const SideKey key = side_key(p, waiting);
-    if (!has(keys, key))
-      return false;
-    if (!next || has(next, key))
-      return true;
-    // The key has to change. See if this position allows it.
-    const auto wanted = [&](SideKey after) { return has(next, after); };
-    return waiting ? any_key_after_reply(key, attacked_key(p) & mask, wanted)
-                   : any_key_after_move(p, mask, wanted);
-  }
-
-  __device__ __forceinline__ bool has(const unsigned *set, SideKey key) const {
-    const unsigned i = KeyIndex::get(index, key);
-    return set[i >> 5] >> (i & 31) & 1;
+    return plies < 0 || target.useful(p, plies);
   }
 };
 
-// Selects the keys that may turn into one of filter.next with one move.
-__global__ void select_predecessors(KeyFilter filter, unsigned *keys,
-                                    unsigned count) {
-  const unsigned word = global_index();
-  if (word >= (count + 31) / 32)
-    return;
-  const auto wanted = [&](SideKey key) { return filter.has(filter.next, key); };
-  unsigned bits = 0;
-  for (unsigned b = 0; b < 32 && (word << 5 | b) < count; ++b) {
-    const SideKey key = KeyIndex::key(filter.mask, word << 5 | b);
-    bits |=
-        unsigned(filter.waiting ? any_key_after_reply(key, key, wanted)
-                                : any_key_after_move(key, filter.mask, wanted))
-        << b;
-  }
-  keys[word] = bits;
+// Repeated once per move and capture, this fills the costs of a target. A lane
+// may read values that others have just improved, which does no harm.
+__global__ void fill_pawn_costs(SideKey mask, const unsigned *index,
+                                PawnCosts *costs, unsigned count) {
+  const unsigned i = global_index();
+  if (i < count)
+    costs[i] =
+        improve_pawn_costs(PawnIndex::key(mask, i), mask, [&](SideKey pawns) {
+          return costs[PawnIndex::get(index, pawns)];
+        });
 }
 
 // Merging within one batch

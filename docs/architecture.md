@@ -232,9 +232,12 @@ repeat little. The cheaper levels above are repeated by several parts.
 The choice uses a 48-bit [key](../src/side_key.hpp) of the side that has just
 moved: its pieces on the first three ranks and its pawns on the second to fourth. A
 part is a set of keys that agree in up to 28 bits. One move changes few bits, so the
-GPU can work out which earlier keys may still lead to a part and drop all other
-positions. Its tables number only the bits that define the part. They take a few
-milliseconds up to 20 bits and 1.6 s for the rare parts with 28.
+GPU can tell which earlier positions may still lead to a part and drop all others.
+It compares the key with that of the part. Each move puts at most one piece on a new
+square and takes one from an old square, and captures only take, so counting the wrong
+squares is enough for the pieces. A table of at most 2^24 entries holds the fewest
+moves for the pawns. It is filled in under a millisecond for most parts. Listing all
+keys instead took over a second for parts with 28 bits.
 A position is also dropped if it needs a capture or move that it does not allow.
 These tests may keep useless positions but must never drop a useful one, which
 `side_key_test` checks on random games.
