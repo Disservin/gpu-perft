@@ -257,7 +257,9 @@ Levels finish from the top down, so tables take over the memory of finished ones
 The tables with four and six plies left must not overflow then. The level with five
 plies left is swept once per hash range if it does not fit. A finished table only
 needs its positions, so lower tables that have not been started take the memory of
-its slots and whatever it did not use. If one of the two overflows, the part is
+its slots and whatever it did not use. From six plies left, finished positions first
+move to the start of the memory, so that the rest is in one piece. The next table can
+then use what all higher ones have left behind. If one of the two overflows, the part is
 [divided](../src/parts.cpp) by another bit of the key and the counts of both halves
 are added. This does not change the plan. Parts with 28 bits or a single key cannot
 be divided like that. They are searched in ranges of the hash of the side that has

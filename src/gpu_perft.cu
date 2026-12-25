@@ -546,10 +546,12 @@ struct Workspace {
 
   // Called when a table and all above it are complete. Only its positions are
   // still needed, so lower tables that have not been started take the memory of
-  // its slots and what it did not use.
+  // its slots, of all higher tables and what it did not use.
   void release_after(int level) {
     if (!overlapping || level == 0 || tables[level - 1].started)
       return;
+    if (level + 3 <= 6)
+      move_to_start(tables[level]);
     const SharedTable &table = tables[level];
     const size_t end = arena.size / 64 * 64;
     const size_t begin = size_t(reinterpret_cast<char *>(table.dense.data) -
@@ -573,8 +575,9 @@ struct Workspace {
       place_bytes(4, used, end);
       break;
     case 6:
-      place_bytes(2, used, between(0.5));
-      place_bytes(1, between(0.5), end);
+      // The first of both can be swept in ranges but the second must fit.
+      place_bytes(2, used, between(0.3));
+      place_bytes(1, between(0.3), end);
       break;
     case 5:
       place_bytes(1, used, end);
@@ -587,6 +590,25 @@ struct Workspace {
         place_bytes(0, used, std::min(end, used + max_ordered()));
       break;
     }
+  }
+
+  // Moves the positions of a finished table to the start of the arena, so that
+  // the free memory is in one piece.
+  void move_to_start(SharedTable &table) {
+    char *const from = reinterpret_cast<char *>(table.dense.data);
+    const size_t gap = size_t(from - arena.data);
+    const size_t bytes = size_t(table.count) * sizeof(CompactPosition);
+    // Pieces no longer than the gap do not overlap. Many short ones would take
+    // too long to be worth it.
+    if (!gap || gap < bytes / 64)
+      return;
+    for (size_t done = 0; done < bytes; done += gap)
+      check_cuda(cudaMemcpy(arena.data + done, from + done,
+                            std::min(gap, bytes - done),
+                            cudaMemcpyDeviceToDevice),
+                 "move finished table");
+    table.dense.borrow(reinterpret_cast<CompactPosition *>(arena.data),
+                       table.dense.size);
   }
 
   size_t max_ordered() const {
