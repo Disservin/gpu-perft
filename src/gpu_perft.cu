@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -262,6 +263,9 @@ struct SharedTable {
   bool partitioned = false;
   // Positions per parent when the table was last emptied.
   double growth = 0;
+  // Which share of the parents led to the positions of this fill, and where it
+  // begins. Only known if they all come from one table.
+  double begin = 0, share = 1;
   // For --timing
   double searched = 0;
   int fills = 0;
@@ -1050,6 +1054,7 @@ private:
                        int depth, const HashRange &wanted,
                        const HashRange &sweep, double kept) {
     SharedTable &shared = *table_at(depth);
+    const double first = shared.begin, width = shared.share;
     for (unsigned done = 0; done < n;) {
       set_plies_left(depth);
       // No chunk can overflow the table, even at maximum fanout. Chunks shrink
@@ -1060,11 +1065,19 @@ private:
           // Nearly all positions with 4 plies left are useful.
           if (depth - 1 == 6 && discard_useless(depth))
             continue;
-          throw TableOverflow{depth - 1, double(done) / n};
+          double expanded = double(done) / n;
+          // The positions with 5 plies left come in several fills.
+          if (const SharedTable *above = table_at(depth + 1);
+              above && depth - 1 == 4)
+            expanded = above->begin + above->share * expanded;
+          throw TableOverflow{depth - 1, expanded};
         }
         complete = false;
+        shared.share = first + width * done / n - shared.begin;
         drain(depth);
         start_table(depth, n, false);
+        shared.begin += shared.share;
+        shared.share = first + width - shared.begin;
         continue;
       }
       const unsigned chunk =
@@ -1146,6 +1159,8 @@ private:
                                           : HashRange{};
     if (!shared.started)
       start_table(depth, n, complete);
+    shared.begin = 0;
+    shared.share = 1;
     const double expected = shared.growth * n;
     if ((ws.overlapping && !may_overflow(depth)) ||
         shared.count + expected < 0.8 * shared.limit) {
@@ -1165,6 +1180,8 @@ private:
       HashRange range;
       range.first = first;
       range.last = first + size;
+      shared.begin = double(first) / HashRange::end;
+      shared.share = range.fraction();
       const double before = shared.searched;
       insert_children(input, nullptr, n, depth, wanted, range,
                       range.fraction());
@@ -1298,7 +1315,8 @@ private:
     HashRange &kept = full.depth == 6 ? ws.keep_six : ws.keep_four;
     const HashRange whole = kept;
     const unsigned pieces =
-        unsigned(std::clamp(1.1 / std::max(full.expanded, 1e-3), 2.0, 16.0));
+        unsigned(std::clamp(std::ceil(1.1 / std::max(full.expanded, 1e-3)), 2.0,
+                            16.0));
     if (whole.last - whole.first < 256) {
       ws.overlap_tables(false);
       const NodeCount nodes = search(boards).front();
