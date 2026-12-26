@@ -1052,8 +1052,12 @@ private:
       // as it fills up. Small ones make the host wait for the device too often.
       const unsigned room = shared.limit - shared.count;
       if (room < shared.limit / 32) {
-        if (ws.overlapping && !may_overflow(depth))
+        if (ws.overlapping && !may_overflow(depth)) {
+          // Nearly all positions with 4 plies left are useful.
+          if (depth - 1 == 6 && discard_useless(depth))
+            continue;
           throw TableOverflow{depth - 1, double(done) / n};
+        }
         complete = false;
         drain(depth);
         start_table(depth, n, false);
@@ -1076,6 +1080,49 @@ private:
       done += chunk;
       poll_progress();
     }
+  }
+
+  // Drops the positions of the table at `depth` that have no useful child. The
+  // filter keeps many of them, since it only bounds what the last plies can do.
+  // Returns whether that left enough room to go on.
+  bool discard_useless(int depth) {
+    SharedTable &shared = *table_at(depth);
+    const auto begin = std::chrono::steady_clock::now();
+    // Positions are only ordered once this level is done.
+    auto *const selected = reinterpret_cast<CompactPosition *>(ws.order.data);
+    const unsigned batch = unsigned(std::min<size_t>(
+        ws.order.size * sizeof(unsigned) / sizeof(CompactPosition), 1u << 25));
+    unsigned kept = 0;
+    for (unsigned start = 0; start < shared.count; start += batch) {
+      const unsigned n = std::min(batch, shared.count - start);
+      clear(ws.size, 1, "clear selection size");
+      select_parents<<<blocks_for(n, ws.threads), ws.threads,
+                       ws.threads * MoveWindow::bytes_per_thread>>>(
+          CompactPositions{shared.dense.data + start}, n, selected, ws.size,
+          ws.filter(depth - 2));
+      check_launch("select useful positions");
+      const unsigned size = read(ws.size, "read selection size");
+      check_cuda(cudaMemcpy(shared.dense.data + kept, selected,
+                            size * sizeof(CompactPosition),
+                            cudaMemcpyDeviceToDevice),
+                 "keep useful positions");
+      kept += size;
+    }
+    clear(shared.slots.data, shared.slots.size, "clear leaf slots");
+    index_positions<<<blocks_for(kept), kSimpleBlock>>>(
+        CompactPositions{shared.dense.data}, kept, shared.slots.data,
+        unsigned(shared.slots.size));
+    check_launch("index useful positions");
+    if (ws.timing)
+      std::cerr << "keeping " << 100.0 * kept / shared.count << "% of "
+                << shared.count << " positions with " << depth - 1
+                << " plies left\n";
+    shared.count = kept;
+    upload(shared.used.data, &kept, 1, "write leaf count");
+    const std::chrono::duration<double> elapsed =
+        std::chrono::steady_clock::now() - begin;
+    shared.seconds += elapsed.count();
+    return kept < 0.8 * shared.limit;
   }
 
   // Whether the table can be drained while those above are still in use.

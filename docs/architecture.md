@@ -270,7 +270,11 @@ plies left is swept once per hash range if it does not fit. A finished table onl
 needs its positions, so lower tables that have not been started take the memory of
 its slots and whatever it did not use. From six plies left, finished positions first
 move to the start of the memory, so that the rest is in one piece. The next table can
-then use what all higher ones have left behind. If one of the two overflows, the part is
+then use what all higher ones have left behind. The
+pruning only bounds what the last plies can do. In sampled depth 17 parts 67 to 89% of
+the positions with six plies left had no useful child. So when that table is full, all
+its positions are checked by making their moves, and only the useful ones stay. Four
+parts went from 213 to 145 s by this. If one of the two still overflows, the part is
 [divided](../src/parts.cpp) by more bits of the key, also those that its plan left
 out, and the counts of all pieces are added. Their sizes include captures: the chance that
 a piece was taken on a square follows from how often the other side reaches it.

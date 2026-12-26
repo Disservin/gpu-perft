@@ -297,6 +297,44 @@ __global__ void __launch_bounds__(256, 2)
   } while (moves.first < count);
 }
 
+// Thinning out a full table
+
+// Copies the positions with at least one child that the filter keeps.
+__global__ void __launch_bounds__(256, 2)
+    select_parents(CompactPositions input, unsigned n, CompactPosition *output,
+                   unsigned *size, KeyFilter filter) {
+  const unsigned i = global_index();
+  if (i >= n)
+    return;
+  extern __shared__ unsigned pool[];
+  const Position p = input.get(i);
+  MoveWindow moves(pool);
+  unsigned count;
+  do {
+    count = moves.fill(p);
+    const unsigned end = min(count, moves.first + MoveWindow::size);
+    for (unsigned j = moves.first; j < end; ++j)
+      if (filter.contains(p.child(moves.get(j)))) {
+        output[atomicAdd(size, 1u)] = input.data[i];
+        return;
+      }
+    moves.first += MoveWindow::size;
+  } while (moves.first < count);
+}
+
+// Fills empty slots for positions that are all different, see insert_shared().
+__global__ void index_positions(CompactPositions input, unsigned n,
+                                Total *slots, unsigned size) {
+  const unsigned i = global_index();
+  if (i >= n)
+    return;
+  const Total hash = position_hash(input.get(i));
+  const unsigned tag = unsigned(hash >> 32);
+  unsigned index = __umulhi(unsigned(hash) ^ tag, size);
+  while (atomicCAS(slots + index, 0ULL, Total(tag) << 32 | (i + 1)))
+    index = index + 1 == size ? 0 : index + 1;
+}
+
 // Merging queued moves
 
 // Finds moves of one batch that lead to the same position. Slots hold a queue
