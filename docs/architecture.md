@@ -245,6 +245,9 @@ squares is enough for the pieces. A table of at most 2^24 entries holds the fewe
 moves for the pawns. It is filled in under a millisecond for most parts. Listing all
 keys instead took over a second for parts with 28 bits.
 A position is also dropped if it needs a capture or move that it does not allow.
+With three plies left, two moves may need the help of a capture. Then the other side
+must be able to take a man that has to go, even if the first move opens a line. This
+drops 29 to 55% of the positions seven plies before the end in four sampled parts.
 Moves of the side that the key describes are compared before they are made, which
 drops most useless children early.
 A piece that has to leave a known square needs an unknown one to go to, or must be

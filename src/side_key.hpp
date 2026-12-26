@@ -217,6 +217,8 @@ struct KeyTarget {
     if (rest.fits(now.enter, now.leave, now.costs))
       return !look_ahead || !waiting ||
              move_follows(p, key, now, {rest.moves - 1, rest.captures});
+    if (plies == 3 && !fits_after_capture(p, key, now))
+      return false;
     // The next ply has to bring the key closer.
     return waiting ? capture_helps(p, key, now, rest)
                    : move_helps(View(p), key, now, rest);
@@ -288,6 +290,36 @@ private:
     };
     return ((rights & CastleWhiteKing) && fits(0x90, 0x60)) ||
            ((rights & CastleWhiteQueen) && fits(0x11, 0x0c));
+  }
+
+  // With three plies left and no move to spare: whether two moves are enough,
+  // or the other side can take a man in between that has to go. That man has not
+  // moved, or the first move would have been to spare. The move may open a line
+  // for the other side, so our men do not block its sliders.
+  GPU_PERFT_HD_INLINE bool fits_after_capture(const Position &p, SideKey key,
+                                              const State &now) const {
+    const Budget moves{2, 0};
+    // En passant opens lines through the pawn that it takes.
+    if (moves.fits(now.enter, now.leave, now.costs) ||
+        p.ep_square() != kNoSquare)
+      return true;
+    const PieceSets sets(p);
+    const Bitboard them = sets.all & ~p.white;
+    const Bitboard orth = sets.straights & them;
+    const Bitboard diag = sets.diagonals & them;
+    const Bitboard taken =
+        p.white & (Rays(~them).attacks({orth, orth, diag, diag}).any() |
+                   pawn_attacks(Black, sets.pawns & them) |
+                   knight_attacks(sets.knights & them) |
+                   king_attacks(sets.kings & them));
+    const SideKey lost = side_key(taken, sets.pawns) & mask;
+    if ((piece_squares(lost) & now.leaving) &&
+        moves.fits(now.enter, now.leave - 1, now.costs))
+      return true;
+    for (SideKey men = lost & kKeyPawns; men; men &= men - 1)
+      if (moves.fits(now.enter, now.leave, pawn_costs(key ^ (men & -men))))
+        return true;
+    return false;
   }
 
   GPU_PERFT_HD_INLINE bool capture_helps(const Position &p, SideKey key,
