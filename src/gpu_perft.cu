@@ -737,6 +737,10 @@ struct Search {
   // Searches what is left in the shared tables, from the top down.
   void finish_tables() {
     for (int level = ws.levels; level-- > 0;) {
+      // Leaves more memory to the lower tables. Not worth it for a small one.
+      if (level == 3 && ws.planned && ws.overlapping &&
+          ws.tables[level].count > ws.tables[level].limit / 10)
+        discard_useless(collect_depth() + level);
       ws.release_after(level);
       drain(collect_depth() + level);
     }
