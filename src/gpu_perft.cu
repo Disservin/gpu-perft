@@ -42,8 +42,12 @@ void check_cuda(cudaError_t error, const char *what) {
 // Reports a failure of the kernel launched last.
 void check_launch(const char *what) { check_cuda(cudaGetLastError(), what); }
 
-template <class T> void clear(T *device, size_t count, const char *what) {
-  check_cuda(cudaMemset(device, 0, count * sizeof(T)), what);
+template <class T>
+void clear(T *device, size_t count, const char *what,
+           cudaStream_t stream = nullptr) {
+  check_cuda(stream ? cudaMemsetAsync(device, 0, count * sizeof(T), stream)
+                    : cudaMemset(device, 0, count * sizeof(T)),
+             what);
 }
 template <class T>
 void upload(T *device, const T *host, size_t count, const char *what) {
@@ -217,6 +221,32 @@ Share divide(int depth, const GpuConfig &config, bool split) {
 // of deep searches. Startpos parts take seconds up to depth 12.
 unsigned default_parts(int depth) { return 4u << std::clamp(depth - 11, 0, 8); }
 
+// Counts batches of a planned part next to other lanes. While the last kernel
+// of one batch runs out of work, the next batch already fills the device.
+struct CountLane {
+  cudaStream_t stream = nullptr;
+  Buffer<unsigned> moves, size;
+  PositionBuffer unpacked;
+  Buffer<Total> move_table;
+
+  CountLane() = default;
+  CountLane(const CountLane &) = delete;
+  CountLane &operator=(const CountLane &) = delete;
+  ~CountLane() {
+    if (stream)
+      cudaStreamDestroy(stream);
+  }
+
+  void allocate() {
+    constexpr size_t parents = MoveTable::max_parents;
+    check_cuda(cudaStreamCreate(&stream), "create stream");
+    moves.allocate(parents * kMaxMoves);
+    size.allocate(1);
+    unpacked.allocate(parents);
+    move_table.allocate(parents * MoveTable::slots_per_parent);
+  }
+};
+
 // Shares equal positions between batches. The memory is allocated on first use
 // because reserving gigabytes takes longer than many searches.
 struct SharedTable {
@@ -339,6 +369,7 @@ struct Workspace {
   Buffer<unsigned> order; // of the positions in the last table
   Buffer<unsigned> parent_order;
   Buffer<Total> move_table;
+  std::array<CountLane, 2> lanes; // only for planned parts
   // Tables for the last merged levels, the deepest one first.
   std::array<SharedTable, kMaxTables> tables;
   int levels = 0;
@@ -477,6 +508,8 @@ struct Workspace {
   void reserve_tables(int depth) {
     if (!queue)
       throw std::runtime_error("insufficient GPU memory for a planned search");
+    for (CountLane &lane : lanes)
+      lane.allocate();
     pawn_costs.allocate(size_t(1) << popcount(kKeyPawns));
     pawn_index.allocate(PawnIndex::size);
     levels = planned_levels(depth);
@@ -851,6 +884,41 @@ private:
     }
   }
 
+  // Unpacks and counts one batch from the last shared table. Batches of
+  // different lanes overlap. Anything in the default stream waits for all.
+  void count_in_lane(CountLane &lane, CompactPositions input,
+                     const unsigned *order, unsigned start, unsigned n,
+                     bool merge) {
+    const auto finish_queue =
+        ws.cache ? finish_moves<true> : finish_moves<false>;
+    const Positions unpacked = lane.unpacked.view();
+    set_plies_left(3);
+    unpack_positions<<<blocks_for(n), kSimpleBlock, 0, lane.stream>>>(
+        input, order, start, n, unpacked);
+    clear(lane.size.data, 1, "clear move count", lane.stream);
+    MoveTable merged;
+    if (merge) {
+      const unsigned slots = std::bit_ceil(n * MoveTable::slots_per_parent);
+      clear(lane.move_table.data, slots, "clear move table", lane.stream);
+      merged = {lane.move_table.data, slots - 1};
+      expand_distinct<<<blocks_for(n, ws.threads), ws.threads,
+                        ws.threads * MoveWindow::bytes_per_thread,
+                        lane.stream>>>(unpacked, n, lane.moves.data,
+                                       n * kMaxMoves, lane.size.data, merged);
+    } else
+      expand<<<blocks_for(n, ws.threads), ws.threads,
+               ws.threads * MoveWindow::bytes_per_thread, lane.stream>>>(
+          unpacked, n, lane.moves.data, n * kMaxMoves, lane.size.data);
+    // See count_queued() for the number of blocks.
+    const unsigned workers = std::min(8192u, blocks_for(n * 32, ws.threads));
+    finish_queue<<<workers, ws.threads,
+                   ws.threads * WarpQueue::bytes_per_thread(), lane.stream>>>(
+        unpacked, lane.moves.data, lane.size.data, ws.totals.data, ws.overflow,
+        merged);
+    check_launch("count queued moves");
+    poll_progress();
+  }
+
   // Shared tables
 
   // The final expansion that produces positions for a shared table. The move
@@ -908,6 +976,11 @@ private:
     }
     for (unsigned start = 0; start < shared.count; start += batch) {
       const unsigned n = std::min(batch, shared.count - start);
+      if (ws.planned && ws.queue) {
+        count_in_lane(ws.lanes[start / batch % ws.lanes.size()], input, order,
+                      start, n, merge);
+        continue;
+      }
       const Positions unpacked = ws.unpacked.view();
       unpack_positions<<<blocks_for(n), kSimpleBlock>>>(input, order, start, n,
                                                         unpacked);
