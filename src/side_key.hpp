@@ -99,8 +99,8 @@ GPU_PERFT_HD_INLINE SideKey after_move(const Position &p, SideKey key, Move m) {
   return key ^ piece_key(from | to);
 }
 
-// The part of the waiting side's key that belongs to attacked pieces.
-GPU_PERFT_HD_INLINE SideKey attacked_key(const Position &p) {
+// Pieces of the waiting side that may be captured.
+GPU_PERFT_HD_INLINE Bitboard attacked_pieces(const Position &p) {
   const PieceSets sets(p);
   const Bitboard orth = sets.straights & p.white;
   const Bitboard diag = sets.diagonals & p.white;
@@ -111,8 +111,7 @@ GPU_PERFT_HD_INLINE SideKey attacked_key(const Position &p) {
   // En passant takes the pawn behind the square.
   if (p.ep_square() != kNoSquare)
     attacks |= bit(p.ep_square() - 8);
-  return side_key(flip_ranks(sets.all & ~p.white & attacks),
-                  flip_ranks(sets.pawns));
+  return sets.all & ~p.white & attacks;
 }
 
 // Numbers the pawns of a key by those in a mask, like the pext instruction.
@@ -198,6 +197,8 @@ struct KeyTarget {
   SideKey mask = 0, value = 0;
   const PawnCosts *pawns = nullptr;
   const unsigned *index = nullptr; // see PawnIndex
+  // Also look at the move after the next one. Drops more, but takes longer.
+  bool look_ahead = false;
 
   // Whether `plies` plies are enough. The side of the key makes the last one.
   // Looks at the next ply in detail, but ignores pins and checks.
@@ -214,10 +215,11 @@ struct KeyTarget {
       return true;
     const Budget rest{all.moves - !waiting, all.captures - waiting};
     if (rest.fits(now.enter, now.leave, now.costs))
-      return true;
+      return !look_ahead || !waiting ||
+             move_follows(p, key, now, {rest.moves - 1, rest.captures});
     // The next ply has to bring the key closer.
     return waiting ? capture_helps(p, key, now, rest)
-                   : move_helps(p, key, now, rest);
+                   : move_helps(View(p), key, now, rest);
   }
 
   // Whether a move may lead to a useful position, which has `plies` plies left
@@ -298,7 +300,9 @@ private:
         rest.fits(now.enter, now.leave, now.costs >> 3 | 7 << 3 * kMaxCaptures);
     if (!piece && !pawn)
       return false;
-    const SideKey taken = attacked_key(p) & mask;
+    const SideKey taken = side_key(flip_ranks(attacked_pieces(p)),
+                                   flip_ranks(PieceSets(p).pawns)) &
+                          mask;
     if (piece && (piece_squares(taken) & now.leaving))
       return true;
     if (pawn)
@@ -308,11 +312,47 @@ private:
     return false;
   }
 
-  GPU_PERFT_HD_INLINE bool move_helps(const Position &p, SideKey key,
+  // What a side sees when it moves. Its home is on low ranks.
+  struct View {
+    PieceSets sets;
+    Bitboard own;
+    Bitboard blockers; // of sliders and pawns
+    Bitboard targets;  // of pawn captures
+    Bitboard closed;   // squares that no piece can enter
+
+    GPU_PERFT_HD_INLINE explicit View(const Position &p)
+        : sets(p), own(p.white), blockers(sets.all), targets(sets.all & ~own),
+          closed(own) {}
+  };
+
+  // Whether the side of the key can bring it closer with its next move, after
+  // any reply. The other side may open every line with that reply, enter every
+  // square and take pieces that are then recaptured.
+  GPU_PERFT_HD_INLINE bool move_follows(const Position &p, SideKey key,
+                                        const State &now,
+                                        const Budget &rest) const {
+    if (rest.fits(now.enter, now.leave, now.costs))
+      return true;
+    const Position mirrored = p.reverse();
+    View view(mirrored);
+
+    const Bitboard taken = flip_ranks(attacked_pieces(p));
+    const SideKey lost = side_key(taken, view.sets.pawns) & mask;
+    if ((piece_squares(lost) & now.leaving) || (lost & kKeyPawns))
+      return true;
+    view.blockers = view.own;
+    if (p.ep_square() != kNoSquare)
+      view.blockers &= ~flip_ranks(bit(p.ep_square() - 8));
+    view.closed = view.own & ~taken;
+    view.targets = ~view.closed;
+    return move_helps(view, key, now, rest);
+  }
+
+  GPU_PERFT_HD_INLINE bool move_helps(const View &view, SideKey key,
                                       const State &now,
                                       const Budget &rest) const {
-    const PieceSets sets(p);
-    const Bitboard own = p.white, men = sets.pawns & own;
+    const PieceSets &sets = view.sets;
+    const Bitboard own = view.own, men = sets.pawns & own;
     // Piece moves that would be enough
     const bool enters =
         now.enter && rest.fits(now.enter - 1, now.leave, now.costs);
@@ -325,14 +365,14 @@ private:
       const Bitboard others = own & ~men & ~known;
       const Bitboard orth = sets.straights & others;
       const Bitboard diag = sets.diagonals & others;
-      if ((Rays(~sets.all).attacks({orth, orth, diag, diag}).any() |
+      if ((Rays(~view.blockers).attacks({orth, orth, diag, diag}).any() |
            knight_attacks(sets.knights & others) |
            king_attacks(sets.kings & others)) &
           now.entering)
         return true;
     }
-    const Bitboard wanted =
-        ~own & ((leaves ? ~known : 0) | (both ? now.entering : 0));
+    const Bitboard wanted = ~view.closed & ((leaves ? ~(known & ~own) : 0) |
+                                            (both ? now.entering : 0));
     if (wanted)
       for (Bitboard from = now.leaving; from;) {
         const int square = pop_first(from);
@@ -343,7 +383,7 @@ private:
         else if (piece & sets.kings)
           to = king_attacks(piece);
         else {
-          const Axes lines = line_attacks(square, sets.all);
+          const Axes lines = line_attacks(square, view.blockers);
           to = ((piece & sets.straights) ? lines.orth() : 0) |
                ((piece & sets.diagonals) ? lines.diag() : 0);
         }
@@ -353,7 +393,7 @@ private:
     // Pawns, if one step could be enough
     if (!rest.fits(now.enter, now.leave, now.costs, 1))
       return false;
-    const Bitboard empty = ~sets.all, them = sets.all & ~own;
+    const Bitboard empty = ~view.blockers, them = view.targets;
     const auto advance = [&](Bitboard to, int shift) {
       for (; to; to &= to - 1) {
         const Bitboard square = to & -to;

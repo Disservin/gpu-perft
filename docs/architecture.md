@@ -243,6 +243,9 @@ keys instead took over a second for parts with 28 bits.
 A position is also dropped if it needs a capture or move that it does not allow.
 Moves of the side that the key describes are compared before they are made, which
 drops most useless children early.
+A piece that has to leave a known square needs an unknown one to go to, or must be
+captured. From depth 17, and for parts that did not fit, positions are also dropped if
+no reply of the other side can make this possible. Other parts would only lose time.
 These tests may keep useless positions but must never drop a useful one, which
 `side_key_test` checks on random games.
 
@@ -250,7 +253,8 @@ These tests may keep useless positions but must never drop a useful one, which
 The number of positions is close to the product of both, which predicts the size of
 a part. It splits parts until they should fit into 24 GB. By this estimate, parts that
 stay too large hold 0.01% of the positions at startpos depth 16 in 196,001 parts, and
-1.1% at depth 17 in 969,472. With the older plan it was 22% at depth 16 in 119,019
+1.1% at depth 17 in 969,472. The estimate leaves out captures, so parts whose keys miss
+a piece can be many times larger. At depth 17 they take much of the time. With the older plan it was 22% at depth 16 in 119,019
 parts, and would be 39% at depth 17. One side can reach
 11.4 million boards in seven moves, so the last move is sampled there. The sample
 follows a hash of the child. Sampling parents instead counted many children several
@@ -264,7 +268,10 @@ its slots and whatever it did not use. From six plies left, finished positions f
 move to the start of the memory, so that the rest is in one piece. The next table can
 then use what all higher ones have left behind. If one of the two overflows, the part is
 [divided](../src/parts.cpp) by more bits of the key, also those that its plan left
-out, and the counts of all pieces are added. This does not change the plan. Parts
+out, and the counts of all pieces are added. Their sizes include captures: the chance that
+a piece was taken on a square follows from how often the other side reaches it.
+Together with the additional pruning, a depth 17 part went from 834 to 171 s. This does
+not change the plan. Parts
 with a single key cannot be divided like that. They are searched in ranges of the hash of the side that has
 just moved, at the level that overflowed. With four plies left only the levels above
 are repeated. Separate tables remain for ranges that are still too large.
@@ -275,7 +282,8 @@ are repeated. Separate tables remain for ranges that are still too large.
 | Part 7, two hash ranges | over 16 min | under 85 s |
 
 Dividing by the fourth and fifth rank took one of the largest parts of depth 16
-(29416) from 516 to 304 s. It had no other bits left, and ranges of the hash search
+(29416) from 516 to 304 s, and the estimate with captures and the additional pruning
+to 239 s. It had no other bits left, and ranges of the hash search
 positions with four plies left again. Dividing such parts by the key of the other
 side as well was measured and rejected. That side has two moves left at the level
 that overflows, so its key drops few positions there.

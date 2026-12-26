@@ -348,6 +348,7 @@ struct Workspace {
   Buffer<PawnCosts> pawn_costs;
   Buffer<unsigned> pawn_index;
   KeyCube part;
+  bool look_ahead = false; // see KeyTarget
   double selection_ms = 0;
   Buffer<char> arena;
   // Tables of planned parts take over the memory of levels that are finished.
@@ -467,7 +468,9 @@ struct Workspace {
     const int i = depth - kPlanDepth;
     if (!planned || i < 0 || i >= kFilters)
       return {};
-    return {{part.mask, part.value, pawn_costs.data, pawn_index.data}, i};
+    return {{part.mask, part.value, pawn_costs.data, pawn_index.data,
+             look_ahead},
+            i};
   }
 
   // All parts use the same memory.
@@ -1127,6 +1130,7 @@ public:
       throw std::overflow_error("too many roots");
     if (!ws.planned)
       return search(boards);
+    ws.look_ahead = depth > 16;
     return {run_part(boards, part)};
   }
 
@@ -1143,6 +1147,8 @@ private:
     } catch (const TableOverflow &overflow) {
       full = overflow;
     }
+    // Worth its time where many positions wait for a piece to disappear.
+    ws.look_ahead = true;
     if (!splitter)
       splitter = std::make_unique<PartSplitter>(boards.front(), depth);
     // The upper table holds the positions before the move that is divided.

@@ -1,6 +1,7 @@
 #include "parts.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <tuple>
 #include <unordered_map>
@@ -13,8 +14,9 @@ namespace gpu_perft {
 namespace {
 
 // Limits for the estimated positions of a part, at the division and one ply
-// above. Estimates leave out captures. Real numbers are up to twice as large
-// at the depths that matter, which then fills the tables of a 24 GB device.
+// above. Plans leave out captures. Real numbers are up to twice as large at the
+// depths that matter, which then fills the tables of a 24 GB device, and far
+// larger for parts that miss a piece.
 constexpr double kMaxDivided = 60e6;
 constexpr double kMaxAbove = 120e6;
 
@@ -27,6 +29,7 @@ std::uint64_t mix(std::uint64_t h) {
 struct WeightedKey {
   SideKey key;
   double weight;
+  double by_moves = 0; // the part of the weight without captures
 };
 
 // What one side can reach by moving alone, without captures. Positions that
@@ -36,6 +39,9 @@ struct SoloMoves {
   std::vector<double> total;
   // Pairs of keys before and after the last move
   std::vector<std::pair<SideKey, SideKey>> steps;
+  // After all moves, seen by the side as White. A sample has a higher weight.
+  std::vector<Board> boards;
+  double weight = 1;
 
   // Only the bits of the keys in `known` are set.
   SoloMoves(Board board, Color side, int moves, SideKey known)
@@ -43,14 +49,70 @@ struct SoloMoves {
     // Let the side play as White.
     if (side == Black)
       board = Position::pack(board, 0).reverse().unpack();
-    std::vector<Board> boards{prepared(board)};
-    double weight = 1; // positions represented by each board
+    boards = {prepared(board)};
     for (int made = 0;; ++made) {
-      count(boards, weight);
+      count();
       if (made == moves)
         return;
-      advance(boards, weight, made + 1 == moves);
+      advance(made + 1 == moves);
     }
+  }
+
+  // How often each square holds a piece, as seen by the other side.
+  std::array<double, 64> occupancy() const {
+    std::array<double, 64> result{};
+    for (const Board &board : boards)
+      for (Bitboard own = board.occupied[White]; own;)
+        result[pop_first(own) ^ 56] += 1.0 / double(boards.size());
+    return result;
+  }
+
+  // Replaces the last weights by some that include captures. `others` is the
+  // occupancy of the other side.
+  //
+  // A piece can only have been captured where the other side has been. Take the
+  // share of its placements that are still there for the chance of that. This
+  // gives nearly the right number of positions in total, and the right size
+  // for keys that miss a piece.
+  void add_captures(const std::array<double, 64> &others) {
+    // Fits the known numbers of distinct positions after 10 and 11 plies.
+    constexpr double scale = 1.3;
+    constexpr unsigned pairs = 16; // one in so many boards also loses two
+    std::unordered_map<SideKey, double> found;
+    std::size_t index = 0;
+    for (const Board &board : boards) {
+      const Bitboard own = board.occupied[White];
+      const Bitboard pawns = board.pieces[White][Pawn];
+      const auto add = [&](Bitboard lost, double chance) {
+        found[side_key(own & ~lost, pawns & ~lost) & known] += weight * chance;
+      };
+      // Our pieces may have taken others where they stand.
+      double taken = 1;
+      for (Bitboard rest = own; rest;)
+        taken += scale * others[pop_first(rest)];
+      add(0, taken);
+      const bool both = index++ % pairs == 0;
+      for (Bitboard rest = own & ~board.pieces[White][King]; rest;) {
+        const int first = pop_first(rest);
+        const double chance = scale * others[first];
+        if (chance == 0)
+          continue;
+        add(bit(first), chance * taken);
+        if (both)
+          for (Bitboard more = rest; more;) {
+            const int second = pop_first(more);
+            const double again = scale * others[second];
+            if (again > 0)
+              add(bit(first) | bit(second), pairs * chance * again * taken);
+          }
+      }
+    }
+    auto all = sorted(found);
+    auto known_key = keys.back().begin();
+    for (WeightedKey &k : all)
+      if (known_key != keys.back().end() && known_key->key == k.key)
+        k.by_moves = (known_key++)->weight;
+    keys.back() = std::move(all);
   }
 
 private:
@@ -66,16 +128,22 @@ private:
     return side_key(board.occupied[White], board.pieces[White][Pawn]) & known;
   }
 
-  void count(const std::vector<Board> &boards, double weight) {
+  static std::vector<WeightedKey>
+  sorted(const std::unordered_map<SideKey, double> &found) {
+    std::vector<WeightedKey> result;
+    result.reserve(found.size());
+    for (const auto &[key, sum] : found)
+      result.push_back({key, sum, sum});
+    std::sort(result.begin(), result.end(),
+              [](const auto &a, const auto &b) { return a.key < b.key; });
+    return result;
+  }
+
+  void count() {
     std::unordered_map<SideKey, double> found;
     for (const Board &board : boards)
       found[key_of(board)] += weight;
-    std::vector<WeightedKey> sorted;
-    for (const auto &[key, sum] : found)
-      sorted.push_back({key, sum});
-    std::sort(sorted.begin(), sorted.end(),
-              [](const auto &a, const auto &b) { return a.key < b.key; });
-    keys.push_back(std::move(sorted));
+    keys.push_back(sorted(found));
     total.push_back(double(boards.size()) * weight);
   }
 
@@ -91,7 +159,7 @@ private:
   // the same child agree. A sample of parents would count children with several
   // parents more than once. That also rules out sampling before another move.
   // Steps between keys stay complete, since the planner divides badly without.
-  void advance(std::vector<Board> &boards, double &weight, bool last) {
+  void advance(bool last) {
     constexpr std::size_t enough = 250'000;
     const auto order = [](const Position &p) {
       return std::tie(p.a, p.b, p.c, p.white, p.state);
@@ -146,13 +214,16 @@ struct Node {
 // Divides sets of keys, based on what both sides can reach.
 class Planner {
 public:
-  Planner(const Board &board, int plies, SideKey known) {
+  // Only the bits of the keys in `known` are used.
+  Planner(const Board &board, int plies, SideKey known, bool captures) {
     const Color side =
         plies % 2 ? board.side_to_move : opposite(board.side_to_move);
     const int own = (plies + 1) / 2;
-    const SoloMoves mover(board, side, own, known);
-    const double others =
-        SoloMoves(board, opposite(side), plies - own, known).total.back();
+    SoloMoves mover(board, side, own, known);
+    const SoloMoves other(board, opposite(side), plies - own, known);
+    const double others = other.total.back();
+    if (captures)
+      mover.add_captures(other.occupancy());
     auto step = mover.steps.begin();
     for (const auto &k : mover.keys[own - 1]) {
       Parent parent{k.weight * others, {}};
@@ -162,7 +233,7 @@ public:
       parents.push_back(std::move(parent));
     }
     for (const auto &k : mover.keys[own])
-      all.keys.push_back({k.key, k.weight * others});
+      all.keys.push_back({k.key, k.weight * others, k.by_moves * others});
     for (unsigned i = 0; i < parents.size(); ++i)
       all.parents.push_back(i);
   }
@@ -195,11 +266,34 @@ public:
 
   // Both halves of a node, or nothing if it is a single key.
   std::vector<Node> halves(const Node &node) const {
-    const auto [divided, above] = sizes(node);
+    // The parents of keys that need a capture are not known. Such keys favour
+    // bits that repeat much, so they only count if the others are alike.
+    int best = best_bit(node, &WeightedKey::by_moves);
+    if (best < 0)
+      best = best_bit(node, &WeightedKey::weight);
+    std::vector<Node> result;
+    if (best >= 0) // otherwise a single key
+      for (const SideKey value : {0, 1})
+        result.push_back(
+            select(node, {node.cube.mask | SideKey(1) << best,
+                          node.cube.value | value << best, 0}));
+    return result;
+  }
+
+private:
+  // The bit that divides the weights evenly and needs few parents twice, or -1.
+  int best_bit(const Node &node, double WeightedKey::*weight) const {
+    double divided = 0;
     double ones[kSideKeyBits]{};
-    for (const auto &k : node.keys)
+    for (const auto &k : node.keys) {
+      if (k.*weight == 0)
+        continue;
+      divided += k.*weight;
       for (SideKey bits = k.key; bits; bits &= bits - 1)
-        ones[__builtin_ctzll(bits)] += k.weight;
+        ones[__builtin_ctzll(bits)] += k.*weight;
+    }
+    if (divided == 0)
+      return -1;
 
     // Parents that would be needed on both sides of each bit.
     double both[kSideKeyBits]{};
@@ -213,7 +307,7 @@ public:
       for (SideKey bits = one & zero; bits; bits &= bits - 1)
         both[__builtin_ctzll(bits)] += parents[i].weight;
     }
-    // Prefer an even division that needs few parents twice.
+    const double above = sizes(node).second;
     int best = -1;
     double best_cost = 0;
     for (int b = 0; b < kSideKeyBits; ++b) {
@@ -222,22 +316,16 @@ public:
         continue;
       const double evenness =
           -share * std::log(share) - (1 - share) * std::log(1 - share);
-      const double cost = (both[b] / above + 1e-3) / evenness;
+      const double repeated = above > 0 ? both[b] / above : 0;
+      const double cost = (repeated + 1e-3) / evenness;
       if (best < 0 || cost < best_cost) {
         best = b;
         best_cost = cost;
       }
     }
-    std::vector<Node> result;
-    if (best >= 0) // otherwise a single key
-      for (const SideKey value : {0, 1})
-        result.push_back(
-            select(node, {node.cube.mask | SideKey(1) << best,
-                          node.cube.value | value << best, 0}));
-    return result;
+    return best;
   }
 
-private:
   std::vector<Parent> parents;
   Node all;
 };
@@ -248,7 +336,7 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth, bool wide) {
     return {KeyCube{}};
   // The older plan must never change, or its finished parts become invalid.
   const bool narrow = depth <= 16 && !wide;
-  const Planner planner(board, plies, narrow ? kNearKey : ~SideKey(0));
+  const Planner planner(board, plies, narrow ? kNearKey : ~SideKey(0), false);
   const int max_bits = narrow ? 28 : kSideKeyBits;
   std::vector<Node> open{planner.everything()};
   std::vector<KeyCube> done;
@@ -282,7 +370,7 @@ std::vector<KeyCube> plan_parts(const Board &board, int depth, bool wide) {
 PartSplitter::PartSplitter(const Board &board, int depth) {
   if (depth > kPlanDepth)
     planner =
-        std::make_unique<Planner>(board, depth - kPlanDepth, ~SideKey(0));
+        std::make_unique<Planner>(board, depth - kPlanDepth, ~SideKey(0), true);
 }
 
 PartSplitter::~PartSplitter() = default;

@@ -97,7 +97,8 @@ int main(int argc, char **argv) {
             });
       costs = next;
     }
-    const KeyTarget target{mask, value, costs.data(), index.data()};
+    const KeyTarget target{mask, value, costs.data(), index.data(),
+                           game / 4 % 2 == 0};
     for (int plies = 0; plies <= kMaxPawnMoves + kMaxCaptures; ++plies) {
       if (plies <= last) {
         ++pairs;
