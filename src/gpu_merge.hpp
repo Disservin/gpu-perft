@@ -177,7 +177,8 @@ __global__ void order_groups(Input input, unsigned n, unsigned *groups,
 // end without reading its board.
 //
 // The representatives in `dense` stay valid until the host drains the table. A
-// busy slot is skipped to avoid waiting on another lane of the same warp.
+// slot that stays busy is skipped, since it may wait for another lane of the
+// same warp.
 __device__ __forceinline__ void insert_shared(const Position &p,
                                               CompactPosition *dense,
                                               Total *slots, unsigned size,
@@ -198,6 +199,10 @@ __device__ __forceinline__ void insert_shared(const Position &p,
       slot.store(Total(tag) << 32 | (dst + 1), cuda::memory_order_release);
       return;
     }
+    // Another lane is about to fill the slot, maybe with the same position.
+    // Give it some time, but it could wait for this one.
+    for (int i = 0; old == busy && i < 32; ++i)
+      old = slot.load(cuda::memory_order_acquire);
     if (old == busy || unsigned(old >> 32) != tag)
       continue;
     CompactPosition &match = dense[unsigned(old) - 1];
