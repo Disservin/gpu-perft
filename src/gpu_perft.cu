@@ -1087,7 +1087,7 @@ private:
                     ws.threads * MoveWindow::bytes_per_thread>>>(
           input, order, done, chunk, shared.dense.data, shared.slots.data,
           unsigned(shared.slots.size), shared.used.data, wanted, sweep,
-          ws.filter(depth - 1));
+          ws.filter(depth - 1), depth - 1);
       check_launch("collect shared positions");
       shared.count = read(shared.used.data, "read shared position count");
       shared.seconds += std::chrono::duration<double>(

@@ -248,6 +248,7 @@ public:
 };
 
 // Expands parents straight into a shared table, keeping children in a range.
+// They have `plies` plies left.
 // Of these, one sweep keeps those whose MoverHash is in another range. `order`
 // may be null.
 template <class Input>
@@ -255,7 +256,7 @@ __global__ void __launch_bounds__(256, 2)
     expand_into(Input input, const unsigned *order, unsigned first, unsigned n,
                 CompactPosition *dense, Total *slots, unsigned size,
                 unsigned *used, HashRange range, HashRange sweep,
-                KeyFilter filter) {
+                KeyFilter filter, int plies) {
   const unsigned i = global_index();
   if (i >= n)
     return;
@@ -291,7 +292,8 @@ __global__ void __launch_bounds__(256, 2)
     for (unsigned j = moves.first; j < kept; ++j) {
       const Position child = p.child(moves.get(j));
       if ((everything || range.contains(child)) && filter.contains(child))
-        insert_shared(child, dense, slots, size, used);
+        insert_shared(child.without_idle_rights(plies), dense, slots, size,
+                      used);
     }
     moves.first += MoveWindow::size;
   } while (moves.first < count);

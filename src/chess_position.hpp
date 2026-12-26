@@ -18,6 +18,31 @@ struct Position {
   GPU_PERFT_HD_INLINE unsigned rights() const { return (state >> 1) & 15; }
   GPU_PERFT_HD_INLINE int ep_square() const { return int(state >> 5) - 1; }
 
+  // Drops castling rights that nobody can use within `plies` plies, since too
+  // many men stand between king and rook. Such positions have the same perft
+  // and can be merged. Each man in the way takes a ply to leave. One that is
+  // captured there leaves another man in its place.
+  GPU_PERFT_HD_INLINE Position without_idle_rights(int plies) const {
+    Position p = *this;
+    if (plies > 4 || !rights())
+      return p;
+    const Bitboard them = (a | b | c) & ~white;
+    const auto keep = [&](unsigned right, Bitboard way, Bitboard own,
+                          Bitboard other, int own_limit, int other_limit) {
+      if (popcount(way & own) > own_limit ||
+          popcount(way & other) > other_limit)
+        p.state &= ~(right << 1);
+    };
+    const int mine = plies > 2, theirs = plies > 3 ? 2 : 0;
+    keep(CastleWhiteKing, 0x60, white, them, mine, mine);
+    keep(CastleWhiteQueen, 0x0e, white, them, mine, mine);
+    keep(CastleBlackKing, Bitboard(0x60) << 56, them, white, theirs,
+         theirs ? 2 : 1);
+    keep(CastleBlackQueen, Bitboard(0x0e) << 56, them, white, theirs,
+         theirs ? 2 : 1);
+    return p;
+  }
+
   GPU_PERFT_HD_INLINE bool same_board(const Position &o) const {
     return a == o.a && b == o.b && c == o.c && white == o.white &&
            state == o.state;

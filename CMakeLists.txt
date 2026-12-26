@@ -71,6 +71,12 @@ if(BUILD_TESTING)
   target_compile_options(bulk-test PRIVATE -O2)
   add_test(NAME cpu_bulk_counters COMMAND bulk-test 1000)
 
+  # Checks that dropping useless castling rights does not change perft.
+  add_executable(castling-test tests/castling_test.cpp src/chess.cpp)
+  target_include_directories(castling-test PRIVATE src)
+  target_compile_options(castling-test PRIVATE -O2)
+  add_test(NAME cpu_idle_castling_rights COMMAND castling-test 2000)
+
   add_executable(checkpoint-test
     tests/checkpoint_test.cpp src/checkpoint.cpp src/node_count.cpp)
   target_include_directories(checkpoint-test PRIVATE src)

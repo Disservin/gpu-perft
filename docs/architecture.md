@@ -154,6 +154,11 @@ counted, because counting reads each parent many times. Tables live for one
 search. Cached NPS therefore measures all
 represented paths, including repeated positions.
 
+Castling rights are dropped before a position with up to four plies left enters a
+table, if too many men stand between king and rook for anyone to castle in time. This
+merges another 2.5% of the positions with three plies left at depths 16 and 17.
+`castling_test` checks that perft stays the same.
+
 Some levels have more unique positions than their table holds. Splitting them
 arbitrarily repeats work, because equal positions then land in different fills
 and are searched again. The split instead follows the side that is not moving.
