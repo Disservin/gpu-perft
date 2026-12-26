@@ -446,7 +446,10 @@ struct Workspace {
             queue_size * sizeof(unsigned) <= 2ull * capacity * Positions::bytes;
     if (queue)
       moves.allocate(queue_size);
-    storage.allocate(batch + (depth - (queue ? 3 : 1) + dividing) * capacity);
+    // Planned searches collect all later plies in tables.
+    const int buffered = planned ? depth - planned_levels(depth) - 2
+                                 : depth - (queue ? 3 : 1);
+    storage.allocate(batch + (buffered + dividing) * capacity);
     if (cache) {
       scratch.allocate(capacity);
       table.allocate(2ull * capacity);
