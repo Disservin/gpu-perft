@@ -917,8 +917,9 @@ private:
       expand<<<blocks_for(n, ws.threads), ws.threads,
                ws.threads * MoveWindow::bytes_per_thread, lane.stream>>>(
           unpacked, n, lane.moves.data, n * kMaxMoves, lane.size.data);
-    // See count_queued() for the number of blocks.
-    const unsigned workers = std::min(8192u, blocks_for(n * 32, ws.threads));
+    // See count_queued() for the number of blocks. These smaller batches were
+    // fastest with fewer blocks, while 2,048 are slower there.
+    const unsigned workers = std::min(2048u, blocks_for(n * 32, ws.threads));
     finish_queue<<<workers, ws.threads,
                    ws.threads * WarpQueue::bytes_per_thread(), lane.stream>>>(
         unpacked, lane.moves.data, lane.size.data, ws.totals.data, ws.overflow,
