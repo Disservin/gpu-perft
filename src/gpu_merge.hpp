@@ -178,11 +178,11 @@ __global__ void order_groups(Input input, unsigned n, unsigned *groups,
 //
 // The representatives in `dense` stay valid until the host drains the table. A
 // slot that stays busy is skipped, since it may wait for another lane of the
-// same warp.
+// same warp. Positions beyond `limit` are lost, but still counted in `used`.
 __device__ __forceinline__ void insert_shared(const Position &p,
                                               CompactPosition *dense,
                                               Total *slots, unsigned size,
-                                              unsigned *used) {
+                                              unsigned *used, unsigned limit) {
   constexpr Total busy = 0xffffffffULL;
   const CompactPosition entry = CompactPosition::pack(p);
   const Total hash = position_hash(p);
@@ -195,6 +195,11 @@ __device__ __forceinline__ void insert_shared(const Position &p,
     if (!old &&
         slot.compare_exchange_strong(old, busy, cuda::memory_order_acq_rel)) {
       const unsigned dst = atomicAdd(used, 1u);
+      if (dst >= limit) {
+        // Keep some slots empty, so that every lookup ends.
+        slot.store(0, cuda::memory_order_release);
+        return;
+      }
       dense[dst] = entry;
       slot.store(Total(tag) << 32 | (dst + 1), cuda::memory_order_release);
       return;
@@ -260,7 +265,7 @@ template <class Input>
 __global__ void __launch_bounds__(256, 2)
     expand_into(Input input, const unsigned *order, unsigned first, unsigned n,
                 CompactPosition *dense, Total *slots, unsigned size,
-                unsigned *used, HashRange range, HashRange sweep,
+                unsigned *used, unsigned limit, HashRange range, HashRange sweep,
                 KeyFilter filter, int plies) {
   const unsigned i = global_index();
   if (i >= n)
@@ -298,7 +303,7 @@ __global__ void __launch_bounds__(256, 2)
       const Position child = p.child(moves.get(j));
       if ((everything || range.contains(child)) && filter.contains(child))
         insert_shared(child.without_idle_rights(plies), dense, slots, size,
-                      used);
+                      used, limit);
     }
     moves.first += MoveWindow::size;
   } while (moves.first < count);

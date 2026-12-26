@@ -392,6 +392,9 @@ struct Workspace {
   // Tables of planned parts take over the memory of levels that are finished.
   // Then some of them must not overflow.
   bool overlapping = false;
+  // Children per parent that a table needs room for. The mean of a batch is far
+  // below 64 in practice. If not, the search repeats with the safe limit.
+  unsigned most_children = kMaxMoves;
   // Which positions to keep with 4 and with 6 plies left. Only parts that the
   // plan cannot divide any further are searched in several ranges.
   HashRange keep_four, keep_six;
@@ -705,6 +708,9 @@ struct TableOverflow {
         std::clamp(std::ceil(1.1 / std::max(expanded, 1e-3)), 2.0, 16.0));
   }
 };
+
+// A batch had more children than expected and some of them are lost.
+struct TooManyChildren {};
 
 // Traverses the tree depth first in batches. Copies continue one level deeper.
 struct Search {
@@ -1137,8 +1143,8 @@ private:
     const double first = shared.begin, width = shared.share;
     for (unsigned done = 0; done < n;) {
       set_plies_left(depth);
-      // No chunk can overflow the table, even at maximum fanout. Chunks shrink
-      // as it fills up. Small ones make the host wait for the device too often.
+      // Chunks shrink as the table fills up. Small ones make the host wait for
+      // the device too often.
       const unsigned room = shared.limit - shared.count;
       if (room < shared.limit / 32) {
         if (ws.overlapping && !may_overflow(depth)) {
@@ -1161,15 +1167,18 @@ private:
         continue;
       }
       const unsigned chunk =
-          std::min({n - done, 1u << 20, room / unsigned(kMaxMoves)});
+          std::min({n - done, 1u << 20, room / ws.most_children});
       const auto begin = std::chrono::steady_clock::now();
       expand_into<<<blocks_for(chunk, ws.threads), ws.threads,
                     ws.threads * MoveWindow::bytes_per_thread>>>(
           input, order, done, chunk, shared.dense.data, shared.slots.data,
-          unsigned(shared.slots.size), shared.used.data, wanted, sweep,
+          unsigned(shared.slots.size), shared.used.data, shared.limit, wanted,
+          sweep,
           ws.filter(depth - 1), depth - 1);
       check_launch("collect shared positions");
       shared.count = read(shared.used.data, "read shared position count");
+      if (shared.count > shared.limit)
+        throw TooManyChildren{};
       shared.seconds += std::chrono::duration<double>(
                             std::chrono::steady_clock::now() - begin)
                             .count();
@@ -1352,6 +1361,7 @@ public:
     if (!ws.planned)
       return search(boards);
     ws.look_ahead = depth > 16;
+    ws.most_children = 64;
     return {run_part(boards, part)};
   }
 
@@ -1450,6 +1460,17 @@ private:
   }
 
   std::vector<NodeCount> search(const std::vector<Board> &boards) {
+    try {
+      return search_once(boards);
+    } catch (const TooManyChildren &) {
+      if (config.timing)
+        std::cerr << "a batch had too many children, repeating\n";
+      ws.most_children = kMaxMoves;
+      return search_once(boards);
+    }
+  }
+
+  std::vector<NodeCount> search_once(const std::vector<Board> &boards) {
     ws.reset();
     Search traversal(ws);
 

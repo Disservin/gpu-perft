@@ -308,6 +308,12 @@ positions with four plies left again. Dividing such parts by the key of the othe
 side as well was measured and rejected. That side has two moves left at the level
 that overflows, so its key drops few positions there.
 
+Parents are expanded into a table in batches, and the host waits for the count of each
+one. A batch may only have as many parents as the free space allows for. Planned parts
+assume at most 64 children per parent on average instead of the 218 that a position
+can have, so batches stay larger as a table fills up. If a table overflows after all,
+the kernel drops positions but still counts them, and the search repeats with 218.
+
 From depth 16 two more tables merge positions with eight and nine plies left.
 Otherwise many batches expand the same ones, and the table below fills up with
 repeated positions. The level with nine plies left has at most 96 million positions
