@@ -321,6 +321,9 @@ struct SharedTable {
     started = false;
   }
 
+  // The used fraction of a table that was filled once, after the search.
+  double fill() const { return limit ? (searched + count) / limit : 0; }
+
   // Bytes per position including its slots. Three slots for two positions keep
   // lookups short, since most end at the hash bits in the slot.
   static constexpr size_t entry_bytes =
@@ -392,6 +395,14 @@ struct Workspace {
   // Which positions to keep with 4 and with 6 plies left. Only parts that the
   // plan cannot divide any further are searched in several ranges.
   HashRange keep_four, keep_six;
+  // Whether lower tables have to leave the one with 6 plies left alone, whether
+  // they have done so, and where it ends in the arena.
+  bool keep_upper = false, upper_intact = false;
+  size_t upper_bytes = 0;
+  // Whether no key bits are left to divide the part, and into how many ranges
+  // the level with 4 plies left is known to need then.
+  bool keys_used_up = false;
+  unsigned ranges_of_four = 1;
   // Key bits separate positions with equal children, so merging queued moves
   // costs more than it saves for parts with at least this many of them.
   int unmerged_bits = kSideKeyBits + 1;
@@ -453,6 +464,7 @@ struct Workspace {
   void reset() {
     if (planned && overlapping)
       overlap_tables(true);
+    upper_intact = false;
     clear(totals.data, totals.size, "clear totals");
     clear(counters.data, counters.size, "clear counters");
     for (SharedTable &shared : tables) {
@@ -590,8 +602,11 @@ struct Workspace {
   void release_after(int level) {
     if (!overlapping || level == 0 || tables[level - 1].started)
       return;
-    if (level + 3 <= 6)
-      move_to_start(tables[level]);
+    // Lower tables may take the place of the one with 6 plies left, unless it is
+    // still needed for other ranges of the hash.
+    const size_t floor = keep_upper && level < 3 ? upper_bytes : 0;
+    if (level + 3 <= 6 && move_to(tables[level], floor) && level < 3 && !floor)
+      upper_intact = false;
     const SharedTable &table = tables[level];
     const size_t end = arena.size / 64 * 64;
     const size_t begin = size_t(reinterpret_cast<char *>(table.dense.data) -
@@ -615,6 +630,8 @@ struct Workspace {
       place_bytes(4, used, end);
       break;
     case 6:
+      upper_intact = true;
+      upper_bytes = used;
       // The first of both can be swept in ranges but the second must fit.
       place_bytes(2, used, between(0.3));
       place_bytes(1, between(0.3), end);
@@ -624,31 +641,33 @@ struct Workspace {
       break;
     case 4:
       // Either side of the positions, but no more than can be ordered.
-      if (begin > end - used)
-        place_bytes(0, 0, std::min(begin, max_ordered()));
-      else
+      if (begin - floor > end - used) {
+        place_bytes(0, floor, floor + std::min(begin - floor, max_ordered()));
+        upper_intact = upper_intact && floor;
+      } else
         place_bytes(0, used, std::min(end, used + max_ordered()));
       break;
     }
   }
 
-  // Moves the positions of a finished table to the start of the arena, so that
-  // the free memory is in one piece.
-  void move_to_start(SharedTable &table) {
+  // Moves the positions of a finished table to `target` in the arena, so that
+  // the free memory is in one piece. Returns whether anything was moved.
+  bool move_to(SharedTable &table, size_t target) {
     char *const from = reinterpret_cast<char *>(table.dense.data);
-    const size_t gap = size_t(from - arena.data);
+    char *const to = arena.data + target;
+    const size_t gap = size_t(from - to);
     const size_t bytes = size_t(table.count) * sizeof(CompactPosition);
     // Pieces no longer than the gap do not overlap. Many short ones would take
     // too long to be worth it.
     if (!gap || gap < bytes / 64)
-      return;
+      return false;
     for (size_t done = 0; done < bytes; done += gap)
-      check_cuda(cudaMemcpy(arena.data + done, from + done,
-                            std::min(gap, bytes - done),
+      check_cuda(cudaMemcpy(to + done, from + done, std::min(gap, bytes - done),
                             cudaMemcpyDeviceToDevice),
                  "move finished table");
-    table.dense.borrow(reinterpret_cast<CompactPosition *>(arena.data),
+    table.dense.borrow(reinterpret_cast<CompactPosition *>(to),
                        table.dense.size);
+    return true;
   }
 
   size_t max_ordered() const {
@@ -679,6 +698,12 @@ struct Workspace {
 struct TableOverflow {
   int depth;       // plies left in the table that is full
   double expanded; // fraction of the parents that did fit
+
+  // Ranges of the hash that should fit
+  unsigned pieces() const {
+    return unsigned(
+        std::clamp(std::ceil(1.1 / std::max(expanded, 1e-3)), 2.0, 16.0));
+  }
 };
 
 // Traverses the tree depth first in batches. Copies continue one level deeper.
@@ -745,12 +770,66 @@ struct Search {
       if (level == 3 && ws.planned && ws.overlapping &&
           ws.tables[level].count > ws.tables[level].limit / 10)
         discard_useless(collect_depth() + level);
+      if (level == 3 && ws.planned && ws.overlapping) {
+        finish_below_six(ws.ranges_of_four);
+        return;
+      }
       ws.release_after(level);
       drain(collect_depth() + level);
     }
   }
 
 private:
+  // Searches the finished table with 6 plies left. If the one with 4 plies left
+  // is full, only the levels between them are repeated, once for each range of
+  // the hash. Dividing by more key bits comes first, since that drops positions.
+  void finish_below_six(unsigned ranges) {
+    if (ranges > 1) {
+      finish_in_ranges(ranges);
+      return;
+    }
+    try {
+      for (int level = 3; level >= 0; --level) {
+        ws.release_after(level);
+        drain(collect_depth() + level);
+      }
+      return;
+    } catch (const TableOverflow &full) {
+      if (full.depth != 4 || !ws.keys_used_up || !ws.upper_intact ||
+          ws.keep_four.last - ws.keep_four.first < 256)
+        throw;
+      ranges = full.pieces();
+      if (ws.timing)
+        std::cerr << "table with 4 plies left is full after "
+                  << 100 * full.expanded << "%, continuing with " << ranges
+                  << " ranges\n";
+    }
+    finish_in_ranges(ranges);
+  }
+
+  void finish_in_ranges(unsigned ranges) {
+    const HashRange whole = ws.keep_four;
+    const bool kept = ws.keep_upper;
+    const auto restore = [&] {
+      ws.keep_four = whole;
+      ws.keep_upper = kept;
+    };
+    try {
+      for (unsigned i = 0; i < ranges; ++i) {
+        for (int level = 0; level < 3; ++level)
+          ws.tables[level].forget();
+        ws.keep_four = whole.part(i, ranges);
+        // The last range can use all memory.
+        ws.keep_upper = kept || i + 1 < ranges;
+        finish_below_six(1);
+      }
+    } catch (...) {
+      restore();
+      throw;
+    }
+    restore();
+  }
+
   void visit_chunks(Positions input, unsigned n, int depth, unsigned chunk) {
     for (unsigned start = 0; start < n; start += chunk)
       visit(input + start, std::min(chunk, n - start), depth);
@@ -1304,7 +1383,10 @@ private:
     }
     if (ws.progress)
       ws.progress->add_oversized();
-    return run_ranges(boards, full);
+    ws.keys_used_up = true;
+    const NodeCount total = run_ranges(boards, full);
+    ws.keys_used_up = false;
+    return total;
   }
 
   // Searches a part in ranges of the hash of the side that has just moved.
@@ -1315,23 +1397,53 @@ private:
                        const TableOverflow &full) {
     HashRange &kept = full.depth == 6 ? ws.keep_six : ws.keep_four;
     const HashRange whole = kept;
-    const unsigned pieces =
-        unsigned(std::clamp(std::ceil(1.1 / std::max(full.expanded, 1e-3)), 2.0,
-                            16.0));
+    const unsigned pieces = full.pieces();
     if (whole.last - whole.first < 256) {
       ws.overlap_tables(false);
       const NodeCount nodes = search(boards).front();
       ws.overlap_tables(true);
       return nodes;
     }
+    // Repeat the levels above only once if there is enough memory.
+    if (full.depth == 4 && ws.levels > 3 && ws.ranges_of_four == 1 &&
+        whole.everything() && ws.keep_six.everything()) {
+      ws.ranges_of_four = pieces;
+      try {
+        const NodeCount nodes = search(boards).front();
+        ws.ranges_of_four = 1;
+        return nodes;
+      } catch (const TableOverflow &) {
+        ws.ranges_of_four = 1;
+      }
+    }
+    // Each range with 6 plies left shows how wide the next one may be. Equal
+    // positions become more common as the table fills up, so that the share of
+    // the parents that did fit asks for too many ranges.
+    constexpr double wanted_fill = 0.75;
+    const bool six = full.depth == 6;
     NodeCount total = 0;
-    for (unsigned i = 0; i < pieces; ++i) {
-      kept = whole.part(i, pieces);
+    double width = double(whole.last - whole.first) / pieces;
+    for (unsigned first = whole.first; first < whole.last;) {
+      const unsigned left = whole.last - first;
+      unsigned size = unsigned(std::ceil(std::min(width, double(left))));
+      if (left - size < size / 4)
+        size = left; // no small rest
+      kept.first = first;
+      kept.last = first + size;
       try {
         add_nodes(total, search(boards).front());
+        if (six)
+          width = size * std::clamp(wanted_fill /
+                                        std::max(ws.tables[3].fill(), 1e-3),
+                                    0.5, 4.0);
       } catch (const TableOverflow &again) {
+        if (six && again.depth == 6 && size >= 512) {
+          width = 0.6 * size;
+          continue;
+        }
         add_nodes(total, run_ranges(boards, again));
       }
+      first += size;
     }
     kept = whole;
     return total;

@@ -289,8 +289,12 @@ a piece was taken on a square follows from how often the other side reaches it.
 Together with the additional pruning, a depth 17 part went from 834 to 171 s. This does
 not change the plan. Parts
 with a single key cannot be divided like that. They are searched in ranges of the hash of the side that has
-just moved, at the level that overflowed. With four plies left only the levels above
-are repeated. Separate tables remain for ranges that are still too large.
+just moved, at the level that overflowed. With six plies left all levels above are
+repeated, so each range should fill the table. How full it was sets the width of the
+next range. If the table with four plies left overflows, the finished one with six
+plies left stays where it is and only the levels between them are repeated for each
+range. Dividing by the key comes first, since that also drops positions. Separate tables remain for ranges that are
+still too large.
 
 | Startpos D16 on an RTX 4090 | Separate tables | Now |
 | --- | ---: | ---: |
