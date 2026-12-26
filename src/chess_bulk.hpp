@@ -80,8 +80,13 @@ struct SquareValues {
 
 // Returns the replies to all regular moves of White and passes each irregular
 // legal move to `emit`.
+//
+// Some moves of pieces near the opposing king change nothing else than the
+// moves of that king. They are counted without these and also emitted, with
+// true as second argument. count_king_moves() then gives the rest.
 template <class Emit>
-GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
+GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit_any) {
+  const auto emit = [&](Move m) { emit_any(m, false); };
   const PieceSets sets(p);
   const Bitboard all = sets.all, us = p.white, them = all & ~us, empty = ~all;
   const Bitboard straights = sets.straights, diagonals = sets.diagonals;
@@ -127,16 +132,18 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
   const Bitboard our_ring = king_attacks(king);
   const Bitboard danger = ours.any() | knight_attacks(knights & us) | our_ring |
                           pawn_attacks(White, pawns & us);
+  const Bitboard their_steps = ring & ~(danger | them);
+  const int their_castling = count_castling(rights, all, danger);
   int pass;
   {
     BitCounter sum;
     sum.eight(slides & open);
     sum.eight(jumps & open);
     sum.two(single | twice, hit_left & us);
-    sum.two(hit_right & us, ring & ~(danger | them));
+    sum.two(hit_right & us, their_steps);
     pass = sum.total() +
            extra_promotions(single, hit_left & us, hit_right & us) +
-           count_castling(rights, all, danger);
+           their_castling;
   }
 
   // Squares the opposing king may enter now or after a capture next to it.
@@ -176,6 +183,16 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
   const Bitboard keep_knight = knight_attacks(zone | target_king);
   const Bitboard keep_pawn = pawn_attacks(Black, zone | target_king);
   const Bitboard keep_king = king_attacks(zone);
+
+  // Squares that rule out that only the moves of the opposing king change.
+  const Bitboard hard_to = promoting | pin_lines | (avoid & them);
+  const Bitboard hard_from = promoting | (uncovered.rank ? far.rank : 0) |
+                             (uncovered.file ? far.file : 0) |
+                             (uncovered.up ? far.up : 0) |
+                             (uncovered.down ? far.down : 0);
+  const Bitboard king_orth = near.orth() | far.orth();
+  const Bitboard king_diag = near.diag() | far.diag();
+  int without_king = 0;
 
   // Pieces of ours that block something along these lines.
   const Bitboard front_two = ((single & kRank6) >> 8) & us;
@@ -294,35 +311,48 @@ GPU_PERFT_HD_INLINE int count_regular(const Position &p, Emit &&emit) {
     Bitboard to =
         slider_moves(from, line_attacks(through, square, all), our_sliders);
     // Destinations and origins that make a move irregular.
-    Bitboard bad = not_to, stay = not_from;
+    Bitboard bad = not_to, stay = not_from, hard = hard_to;
     if (from & straights)
-      bad |= keep_orth, stay |= keep_orth;
+      bad |= keep_orth, stay |= keep_orth, hard |= king_orth;
     if (from & diagonals)
-      bad |= keep_diag, stay |= keep_diag;
+      bad |= keep_diag, stay |= keep_diag, hard |= king_diag;
     if (from & knights)
-      to = knight_attacks_from(square), bad |= keep_knight, stay |= keep_knight;
+      to = knight_attacks_from(square), bad |= keep_knight, stay |= keep_knight,
+          hard |= knight_attacks(target_king);
     to &= targets;
     if (from & king)
       to = king_steps, bad |= keep_king, stay |= keep_king;
+    Bitboard along = 0;
     if (from & blocking.rank)
-      bad |= through.rank;
+      along |= through.rank;
     if (from & blocking.file)
-      bad |= through.file;
+      along |= through.file;
     if (from & blocking.up)
-      bad |= through.up;
+      along |= through.up;
     if (from & blocking.down)
-      bad |= through.down;
+      along |= through.down;
 
-    const Bitboard good = (from & stay) ? 0 : to & ~bad;
+    const Bitboard regular_to = (from & stay) ? 0 : to & ~(bad | along);
+    const Bitboard king_to =
+        (from & hard_from) ? 0 : to & ~(hard | along | regular_to);
+    const Bitboard good = regular_to | king_to;
+    without_king += popcount(king_to);
     const int count = popcount(good);
     regular += count;
     total +=
         count * value.at(square) + 16 * popcount(good & them) - value.sum(good);
     total += popcount(good & (((from & hit_left) << 9) |
                               ((from & hit_right) << 7)));
-    emit_piece_moves(square, to & ~good, them, emit);
+    Bitboard rest = to & ~regular_to;
+    while (rest) {
+      const int target = pop_first(rest);
+      const Move m(square, target,
+                   (them & bit(target)) ? MoveCapture : MoveQuiet);
+      emit_any(m, bool(king_to >> target & 1));
+    }
   }
-  return total + regular * pass;
+  return total + regular * pass -
+         without_king * (popcount(their_steps) + their_castling);
 }
 
 } // namespace gpu_perft

@@ -71,12 +71,15 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
   }
   // Repeat generation in the rare case that the staging area overflows.
   for (unsigned first = 0;; first += WarpQueue::slots) {
-    unsigned count = 0;
+    // `king_only` has a bit for each staged move that needs count_king_moves().
+    unsigned count = 0, king_only = 0;
     if (valid) {
-      const unsigned regular = count_regular(p, [&](Move m) {
+      const unsigned regular = count_regular(p, [&](Move m, bool king) {
         const unsigned slot = count++ - first;
-        if (slot < WarpQueue::slots)
+        if (slot < WarpQueue::slots) {
           q.moves[slot][lane] = m.value;
+          king_only |= unsigned(king) << slot;
+        }
       });
       if (!first)
         sum += Weighted ? Total(regular) * p.root : regular;
@@ -85,11 +88,23 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
     const unsigned staged =
         count > first ? min(count - first, WarpQueue::slots) : 0;
     if constexpr (Shared) {
-      const unsigned end = warp_prefix_sum(staged);
+      // Those that need all replies come first.
+      const unsigned steps = __popc(king_only), full = staged - steps;
+      const unsigned ends = warp_prefix_sum(steps << 16 | full);
+      const unsigned totals = __shfl_sync(kFullWarp, ends, 31);
+      const unsigned total = totals & 0xffff, all = total + (totals >> 16);
+      unsigned at = (ends & 0xffff) - full;
+      unsigned king_at = total + (ends >> 16) - steps;
       for (unsigned j = 0; j < staged; ++j)
-        q.order[end - staged + j] = (j << 5) | lane;
-      const unsigned total = __shfl_sync(kFullWarp, end, 31);
+        q.order[king_only >> j & 1 ? king_at++ : at++] = (j << 5) | lane;
       __syncwarp();
+      for (unsigned j = total + lane; j < all; j += kWarpSize) {
+        const unsigned item = q.order[j], owner = item & 31;
+        const Move move(q.moves[item >> 5][owner]);
+        const unsigned replies =
+            count_king_moves(q.parent(owner).advance(move));
+        sum += Weighted ? Total(replies) * q.weight[owner] : replies;
+      }
       for (unsigned j = lane; j < total; j += kWarpSize) {
         const unsigned item = q.order[j], owner = item & 31;
         const Move move(q.moves[item >> 5][owner]);
@@ -101,7 +116,9 @@ __device__ __forceinline__ Total count_two_plies_bulk(const Position &p,
         break;
     } else {
       for (unsigned j = 0; j < staged; ++j)
-        sum += count_replies(p.advance(Move(q.moves[j][lane])));
+        sum += king_only >> j & 1
+                   ? count_king_moves(p.advance(Move(q.moves[j][lane])))
+                   : count_replies(p.advance(Move(q.moves[j][lane])));
       if (!more)
         break;
     }

@@ -124,6 +124,14 @@ to 43% of the time of two startpos depth 16 parts. Pawns, bishops and queens tha
 capture a pawn attacking them used to be irregular as well. They only need a
 correction by one, which saves about 4% at depth 16.
 
+At depth 17, 21 to 49% of moves in three sampled tables were irregular, and making them
+took more than half of the time for counting. About half of them attack a square next to the
+opposing king. If such a move of a piece gives no check and changes no pin or blocked
+line, the formula still holds for all replies but those of the king. So it is counted in
+bulk without them, and [count_king_moves](../src/chess_leaf.hpp) adds the king's steps
+and castling at about a third of the cost of a full count. This saves about 5% at depths
+16 and 17. Pawn moves could be treated the same way, but that gained nothing more.
+
 `count_replies` has no loop over pieces. Two sliders never reach the same
 square in one direction, so the population count of a directional fill is the
 exact number of moves. Full adders combine the sets before counting bits.

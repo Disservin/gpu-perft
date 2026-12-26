@@ -59,6 +59,20 @@ GPU_PERFT_HD_INLINE int count_castling(unsigned rights, Bitboard all,
           !(blocked & (bit(SQ_C8) | bit(SQ_D8))) && !(all & bit(SQ_B8)));
 }
 
+// Counts only the legal moves of the king of Black, which is not in check.
+GPU_PERFT_HD_INLINE int count_king_moves(const Position &p) {
+  const PieceSets sets(p);
+  const Bitboard them = p.white, us = sets.all & ~them;
+  const Bitboard orth = sets.straights & them, diag = sets.diagonals & them;
+  const Rays rays(~sets.all);
+  const Bitboard danger = rays.attacks({orth, orth, diag, diag}).any() |
+                          knight_attacks(sets.knights & them) |
+                          king_attacks(sets.kings & them) |
+                          pawn_attacks(White, sets.pawns & them);
+  return popcount(king_attacks(sets.kings & us) & ~(danger | us)) +
+         count_castling(p.rights(), sets.all, danger);
+}
+
 // Counts the legal moves of Black after Position::advance. White has just
 // moved. Callers therefore skip mirroring the board for every child. Apart
 // from en passant and slider checks the code is free of branches.

@@ -102,9 +102,14 @@ int main(int argc, char **argv) {
           return 1;
         }
         std::vector<Move> rest;
-        const int regular =
-            count_regular(p, [&](Move m) { rest.push_back(m); });
-        int actual = regular;
+        int king_moves = 0;
+        const int regular = count_regular(p, [&](Move m, bool king) {
+          if (king)
+            king_moves += count_king_moves(p.advance(m));
+          else
+            rest.push_back(m);
+        });
+        int actual = regular + king_moves;
         for (Move m : rest)
           actual += count_replies(p.advance(m));
         if (actual != expected) {

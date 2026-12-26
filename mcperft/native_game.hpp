@@ -61,8 +61,10 @@ private:
 
   static int count_two_plies(const Position &p) {
     int irregular = 0;
-    const int regular = count_regular(
-        p, [&](Move move) { irregular += count_replies(p.advance(move)); });
+    const int regular = count_regular(p, [&](Move move, bool king) {
+      const Position next = p.advance(move);
+      irregular += king ? count_king_moves(next) : count_replies(next);
+    });
     return regular + irregular;
   }
 
